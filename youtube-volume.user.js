@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.5.4
+// @version      1.5.5
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -25,7 +25,7 @@
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
 	// === DEFAULT SETTINGS ===
-	const SCRIPT_VERSION = '1.5.4';
+	const SCRIPT_VERSION = '1.5.5';
 	const DEFAULT_SETTINGS = {
 		volumeStep: 5,
 		enableDefaultVolume: false,
@@ -694,35 +694,66 @@
 					const min = getMin();
 					const max = getMax();
 					const current = getCurrent();
+					const rect = valueEl.getBoundingClientRect();
+					const originalVisibility = valueEl.style.visibility;
 
+					// O editor é montado fora do Shadow DOM fechado. Assim, os atalhos
+					// do YouTube recebem o próprio input como event.target e não
+					// interpretam os dígitos (0-9) como comandos de navegação do vídeo.
+					// type=text evita as particularidades de edição de input[type=number];
+					// inputmode numeric solicita teclado numérico em dispositivos móveis.
 					const input = createEl('input', {
-						type: 'number',
+						type: 'text',
 						className: 'inline-input',
-						min: String(min),
-						max: String(max),
-						step: '1',
 						inputmode: 'numeric',
+						pattern: '[0-9]*',
 						autocomplete: 'off',
-						value: String(current)
+						spellcheck: 'false',
+						maxlength: String(String(max).length),
+						value: String(current),
+						'aria-label': 'Digite um valor numérico'
 					});
+					input.style.cssText = [
+						'position:fixed!important',
+						'top:' + Math.round(rect.top) + 'px!important',
+						'left:' + Math.round(rect.left) + 'px!important',
+						'width:' + Math.max(84, Math.ceil(rect.width)) + 'px!important',
+						'height:' + Math.max(24, Math.ceil(rect.height)) + 'px!important',
+						'box-sizing:border-box!important',
+						'padding:3px 6px!important',
+						'font:700 13px system-ui,sans-serif!important',
+						'font-variant-numeric:tabular-nums!important',
+						'text-align:right!important',
+						'color:#18181b!important',
+						'background:#e5e7eb!important',
+						'border:1px solid #2563eb!important',
+						'border-radius:6px!important',
+						'outline:none!important',
+						'margin:0!important',
+						'z-index:2147483647!important',
+						'pointer-events:auto!important'
+					].join(';');
 
-					valueEl.replaceWith(input);
+					valueEl.style.visibility = 'hidden';
+					(document.body || document.documentElement).appendChild(input);
 
 					function finish(commit) {
 						if (!editing) return;
 						editing = false;
 						if (activeInlineEditor?.input === input) activeInlineEditor = null;
 						if (commit) {
-							const clamped = clamp(input.value, min, max);
-							input.value = String(clamped);
+							const digits = input.value.replace(/\D/g, '');
+							const clamped = clamp(digits, min, max);
 							onCommit(clamped);
 						}
-						input.replaceWith(valueEl);
+						input.remove();
+						valueEl.style.visibility = originalVisibility;
 					}
 
-					// O listener fica no próprio input: ao contrário de um listener
-					// em window/capture, isso permite que a tecla chegue ao campo e
-					// que o navegador execute a inserção nativa dos caracteres.
+					input.addEventListener('input', () => {
+						const digits = input.value.replace(/\D/g, '');
+						if (input.value !== digits) input.value = digits;
+					});
 					input.addEventListener('keydown', event => {
 						if (event.key === 'Enter') {
 							event.preventDefault();
@@ -736,12 +767,12 @@
 							finish(false);
 							return;
 						}
-						// Impede que atalhos do YouTube recebam teclas digitadas,
-						// sem cancelar a ação padrão do input (digitação/setas).
+						// Impede propagação de atalhos após o evento chegar ao input,
+						// sem cancelar a digitação padrão do navegador.
 						event.stopPropagation();
 					});
 					input.addEventListener('blur', () => finish(true));
-					activeInlineEditor = { input, finish };
+					activeInlineEditor = { input, finish, shadow };
 					input.focus();
 					input.select();
 				}
@@ -868,7 +899,7 @@
 			function closeSettings() {
 				document.removeEventListener('keydown', onKeyDown);
 				document.removeEventListener(SETTINGS_CLOSE_EVENT, closeSettings);
-				if (activeInlineEditor?.input?.getRootNode() === shadow) {
+				if (activeInlineEditor?.shadow === shadow) {
 					activeInlineEditor.finish(false);
 				}
 				host.remove();
