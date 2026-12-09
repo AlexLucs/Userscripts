@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.4.7
+// @version      1.4.8
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -23,7 +23,7 @@
 	const DEFAULT_SETTINGS = {
 		volumeStep: 5,
 		enableDefaultVolume: false,
-		defaultVolume: 50,
+		defaultVolume: 20,
 		overlayDuration: 1000
 	};
 	const STORAGE_KEY = 'youtubeVolumeSettings';
@@ -39,6 +39,7 @@
 	let lastDefaultVideoId = null;
 	let defaultVolumeToken = 0;
 	let defaultVolumeRetryTimer = null;
+	let fullscreenMoreVideosActive = false;
 
 	// === SETTINGS STORAGE ===
 	function clamp(value, min, max) {
@@ -81,43 +82,86 @@
 	}
 
 	// === FULLSCREEN "MORE VIDEOS" DETECTION ===
-	function isElementVisible(el) {
-		if (!el || !el.isConnected) return false;
-		const style = getComputedStyle(el);
-		if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
-			return false;
-		}
-		const rect = el.getBoundingClientRect();
-		return rect.width > 0 && rect.height > 0;
+	function isPlayerFullscreen(player) {
+		if (!player) return false;
+		return Boolean(document.fullscreenElement) || player.classList.contains('ytp-fullscreen');
 	}
 
-	function isFullscreenMoreVideosOpen(player) {
-		const isFullscreen =
-			Boolean(document.fullscreenElement) ||
-			player.classList.contains('ytp-fullscreen');
-		if (!isFullscreen) return false;
+	function isMoreVideosShelfElement(el) {
+		if (!(el instanceof Element)) return false;
+		return Boolean(
+			el.closest(
+				'.ytp-fullscreen-grid, .ytp-fullscreen-grid-main-content, .ytp-fullscreen-grid-stills, ' +
+				'.ytp-more-videos, [class*="fullscreen-grid"]'
+			)
+		);
+	}
 
-		const selectors = [
-			'.ytp-fullscreen-grid',
-			'.ytp-endscreen-content',
-			'.ytp-more-videos',
-			'[class*="fullscreen-grid"]'
-		];
+	function isMoreVideosToggleButton(el) {
+		if (!(el instanceof Element)) return false;
+		const btn = el.closest('button, [role="button"]');
+		if (!btn) return false;
+		const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.className || ''}`.toLowerCase();
+		return (
+			label.includes('mais vídeos') ||
+			label.includes('more videos') ||
+			label.includes('fullscreen-grid') ||
+			btn.closest('.ytp-fullscreen-grid-header, [class*="fullscreen-grid"]') !== null
+		);
+	}
 
-		for (const selector of selectors) {
-			const candidates = player.querySelectorAll(selector);
-			for (const candidate of candidates) {
-				if (isElementVisible(candidate)) {
-					return true;
-				}
-			}
+	function handleFullscreenChange() {
+		const player = document.querySelector(PLAYER_SELECTOR);
+		if (!isPlayerFullscreen(player)) {
+			fullscreenMoreVideosActive = false;
+		}
+	}
+
+	function handleDocumentClick(event) {
+		const target = event.target;
+		if (!(target instanceof Element)) return;
+
+		const player = getPlayer(target) || document.querySelector(PLAYER_SELECTOR);
+		if (!isPlayerFullscreen(player)) {
+			fullscreenMoreVideosActive = false;
+			return;
 		}
 
-		const ariaCandidates = player.querySelectorAll('[aria-label*="Mais vídeos" i], [aria-label*="More videos" i]');
-		for (const el of ariaCandidates) {
-			if (el.getAttribute('aria-expanded') === 'true' && isElementVisible(el)) {
-				return true;
+		if (isMoreVideosToggleButton(target)) {
+			// Alterna o estado quando o usuário clica no controle/botão de "Mais vídeos"
+			const toggleBtn = target.closest('button, [role="button"]');
+			const expandedAttr = toggleBtn?.getAttribute('aria-expanded');
+			if (expandedAttr === 'true') {
+				fullscreenMoreVideosActive = true;
+			} else if (expandedAttr === 'false') {
+				fullscreenMoreVideosActive = false;
+			} else {
+				fullscreenMoreVideosActive = !fullscreenMoreVideosActive;
 			}
+			return;
+		}
+
+		// Se o usuário clicou dentro da grade de "Mais vídeos", garante que o scroll fique liberado lá
+		if (isMoreVideosShelfElement(target)) {
+			fullscreenMoreVideosActive = true;
+		}
+	}
+
+	function shouldAllowFullscreenMoreVideosScroll(player, target) {
+		if (!isPlayerFullscreen(player)) {
+			fullscreenMoreVideosActive = false;
+			return false;
+		}
+
+		// Se o cursor está diretamente sobre a área/grade de "Mais vídeos", deixa rolar
+		if (isMoreVideosShelfElement(target)) {
+			fullscreenMoreVideosActive = true;
+			return true;
+		}
+
+		// Se o usuário abriu "Mais vídeos" em tela cheia e ainda não minimizou, deixa rolar
+		if (fullscreenMoreVideosActive) {
+			return true;
 		}
 
 		return false;
@@ -786,7 +830,7 @@
 
 		const player = getPlayer(event.target);
 		if (!player) return;
-		if (isFullscreenMoreVideosOpen(player)) return;
+		if (shouldAllowFullscreenMoreVideosScroll(player, event.target)) return;
 
 		let currentVolume;
 		try {
@@ -854,12 +898,14 @@
 
 	function handleNavigationStart() {
 		hideOverlay();
+		fullscreenMoreVideosActive = false;
 		cancelDefaultVolumeRetry();
 		defaultVolumeToken++;
 	}
 
 	function handleNavigationFinish() {
 		hideOverlay();
+		fullscreenMoreVideosActive = false;
 		if (!settings.enableDefaultVolume) return;
 		const videoId = getVideoId();
 		if (!videoId || videoId === lastDefaultVideoId) return;
@@ -872,6 +918,8 @@
 		capture: true,
 		passive: false
 	});
+	document.addEventListener('click', handleDocumentClick, { capture: true });
+	document.addEventListener('fullscreenchange', handleFullscreenChange);
 	window.addEventListener('yt-navigate-start', handleNavigationStart);
 	window.addEventListener('yt-navigate-finish', handleNavigationFinish);
 	handleNavigationFinish();
