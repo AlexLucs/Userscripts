@@ -1,8 +1,7 @@
-
  // ==UserScript==
  // @name         YouTube Volume Control on Scroll
  // @namespace    https://github.com/AlexLucs/Userscripts
- // @version      1.4.3
+ // @version      1.4.4
  // @description  Control YouTube volume using the mouse wheel over the video player.
  // @author       AlexLucs
  // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -16,10 +15,8 @@
  // @run-at       document-end
  // @license      MIT
  // ==/UserScript==
-
 (function () {
 	'use strict';
-
 	// === DEFAULT SETTINGS ===
 	const DEFAULT_SETTINGS = {
 		volumeStep: 5,
@@ -27,19 +24,15 @@
 		defaultVolume: 50,
 		overlayDuration: 1000
 	};
-
 	const STORAGE_KEY = 'youtubeVolumeSettings';
 	const OVERLAY_ID = 'vm-youtube-volume-overlay';
 	const PLAYER_SELECTOR = '.html5-video-player';
-
 	let settings = loadSettings();
 	let overlay = null;
 	let overlayTimer = null;
 	let lastDefaultVideoId = null;
 	let defaultVolumeToken = 0;
-
 	// === SETTINGS STORAGE ===
-
 	function loadSettings() {
 		try {
 			const saved = GM_getValue(STORAGE_KEY, {});
@@ -53,10 +46,8 @@
 			return { ...DEFAULT_SETTINGS };
 		}
 	}
-
 	function saveSettings(newSettings) {
 		settings = { ...newSettings };
-
 		try {
 			GM_setValue(STORAGE_KEY, settings);
 			return true;
@@ -64,31 +55,22 @@
 			return false;
 		}
 	}
-
 	function clamp(value, min, max) {
 		const number = Number(value);
-
 		if (!Number.isFinite(number)) return min;
-
 		return Math.max(min, Math.min(max, Math.round(number)));
 	}
-
 	// === SETTINGS INTERFACE ===
-
 	function openSettings() {
 		const existing = document.getElementById('vm-youtube-settings');
-
 		if (existing) {
 			existing.remove();
 			return;
 		}
-
 		const host = document.createElement('div');
 		host.id = 'vm-youtube-settings';
 		document.documentElement.appendChild(host);
-
 		const shadow = host.attachShadow({ mode: 'closed' });
-
 		shadow.innerHTML = `
 			<style>
 				:host {
@@ -192,13 +174,10 @@
 					display: none !important;
 				}
 			</style>
-
-			<div class="backdrop">
+			<div class="backdrop" id="backdrop">
 				<div class="panel" role="dialog" aria-modal="true"
 					aria-labelledby="settings-title">
-
 					<h2 id="settings-title">YouTube Volume Control</h2>
-
 					<div class="group">
 						<div class="label">
 							<span>Incremento por rolagem</span>
@@ -209,7 +188,6 @@
 							Percentual de alteração a cada movimento do scroll.
 						</div>
 					</div>
-
 					<div class="group">
 						<div class="row">
 							<div>
@@ -221,7 +199,6 @@
 							<input id="enable-default" type="checkbox">
 						</div>
 					</div>
-
 					<div class="group" id="default-group">
 						<div class="label">
 							<span>Volume padrão</span>
@@ -230,7 +207,6 @@
 						<input id="default-volume" type="range"
 							min="0" max="100" step="1">
 					</div>
-
 					<div class="group">
 						<div class="label">
 							<span>Duração do indicador</span>
@@ -242,33 +218,27 @@
 							Tempo de exibição do percentual na tela.
 						</div>
 					</div>
-
 					<div class="buttons">
 						<button class="reset" id="reset">Restaurar padrões</button>
 						<button class="save" id="save">Salvar</button>
 						<button class="close" id="close">Fechar</button>
 					</div>
-
 					<div class="status" id="status"></div>
 				</div>
 			</div>
 		`;
-
 		const $ = id => shadow.getElementById(id);
-
 		const step = $('step');
 		const defaultVolume = $('default-volume');
 		const duration = $('duration');
 		const enableDefault = $('enable-default');
 		const defaultGroup = $('default-group');
-
 		function updateDisplay() {
 			$('step-value').textContent = `${step.value}%`;
 			$('default-value').textContent = `${defaultVolume.value}%`;
 			$('duration-value').textContent = `${duration.value} ms`;
 			defaultGroup.classList.toggle('hidden', !enableDefault.checked);
 		}
-
 		function setValues(value) {
 			step.value = value.volumeStep;
 			enableDefault.checked = value.enableDefaultVolume;
@@ -276,83 +246,72 @@
 			duration.value = value.overlayDuration;
 			updateDisplay();
 		}
-
 		setValues(settings);
-
 		step.addEventListener('input', updateDisplay);
 		defaultVolume.addEventListener('input', updateDisplay);
 		duration.addEventListener('input', updateDisplay);
 		enableDefault.addEventListener('change', updateDisplay);
-
 		function closeSettings() {
 			host.remove();
 		}
-
-		$('close').addEventListener('click', closeSettings);
-
-		$('save').addEventListener('click', () => {
+		const closeButton = $('close');
+		const saveButton = $('save');
+		const resetButton = $('reset');
+		const backdrop = $('backdrop');
+		const status = $('status');
+		closeButton.addEventListener('click', closeSettings);
+		saveButton.addEventListener('click', () => {
 			const newSettings = {
 				volumeStep: clamp(step.value, 1, 50),
 				enableDefaultVolume: enableDefault.checked,
 				defaultVolume: clamp(defaultVolume.value, 0, 100),
 				overlayDuration: clamp(duration.value, 250, 3000)
 			};
-
 			if (saveSettings(newSettings)) {
-				$('status').textContent = 'Configurações salvas.';
+				status.textContent = 'Configurações salvas.';
 				updateDisplay();
 			} else {
-				$('status').textContent = 'Erro ao salvar configurações.';
+				status.textContent = 'Erro ao salvar configurações.';
 			}
 		});
-
-		$('reset').addEventListener('click', () => {
+		resetButton.addEventListener('click', () => {
 			setValues(DEFAULT_SETTINGS);
-			$('status').textContent = 'Valores padrão restaurados. Salve para confirmar.';
+			status.textContent = 'Valores padrão restaurados. Salve para confirmar.';
 		});
-
-		$('backdrop').addEventListener('click', event => {
-			if (event.target === $('backdrop')) closeSettings();
+		// Close only when the click targets the backdrop itself,
+		// not when it targets the settings panel or its controls.
+		backdrop.addEventListener('click', event => {
+			if (event.target === backdrop) {
+				closeSettings();
+			}
 		});
-
 		shadow.addEventListener('keydown', event => {
-			if (event.key === 'Escape') closeSettings();
+			if (event.key === 'Escape') {
+				closeSettings();
+			}
 		});
 	}
-
 	GM_registerMenuCommand('Configurações do controle de volume', openSettings);
-
 	// === YOUTUBE PLAYER ===
-
 	function getVideoId() {
 		if (location.pathname !== '/watch') return null;
-
 		return new URLSearchParams(location.search).get('v');
 	}
-
 	function getPlayer(target) {
 		if (!(target instanceof Element)) return null;
-
 		const player = target.closest(PLAYER_SELECTOR);
-
 		if (!player || !player.isConnected) return null;
-
 		if (typeof player.getVolume !== 'function' ||
 			typeof player.setVolume !== 'function') return null;
-
 		return player;
 	}
-
 	// === VOLUME INDICATOR ===
-
 	function getOverlay(player) {
 		if (overlay?.parentElement !== player) {
 			overlay = player.querySelector(`#${OVERLAY_ID}`);
-
 			if (!overlay) {
 				overlay = document.createElement('div');
 				overlay.id = OVERLAY_ID;
-
 				overlay.style.cssText = [
 					'position:absolute',
 					'top:24px',
@@ -368,75 +327,53 @@
 					'pointer-events:none',
 					'display:none'
 				].join(';');
-
 				overlay.setAttribute('role', 'status');
 				overlay.setAttribute('aria-live', 'polite');
 			}
-
 			player.appendChild(overlay);
 		}
-
 		return overlay;
 	}
-
 	function showOverlay(player, volume) {
 		const element = getOverlay(player);
-
 		element.textContent = `${volume}%`;
 		element.style.display = 'block';
-
 		clearTimeout(overlayTimer);
-
 		overlayTimer = setTimeout(() => {
 			element.style.display = 'none';
 			overlayTimer = null;
 		}, settings.overlayDuration);
 	}
-
 	function hideOverlay() {
 		clearTimeout(overlayTimer);
 		overlayTimer = null;
-
 		if (overlay?.isConnected) {
 			overlay.style.display = 'none';
 		}
 	}
-
 	// === MOUSE WHEEL CONTROL ===
-
 	function handleScroll(event) {
 		if (!getVideoId()) return;
-
 		if (event.deltaX !== 0 || event.deltaY === 0) return;
-
 		if (event.ctrlKey || event.shiftKey ||
 			event.altKey || event.metaKey) return;
-
 		const player = getPlayer(event.target);
-
 		if (!player) return;
-
 		let currentVolume;
-
 		try {
 			currentVolume = player.getVolume();
 		} catch {
 			return;
 		}
-
 		if (!Number.isFinite(currentVolume)) return;
-
 		const newVolume = Math.max(0, Math.min(100,
 			currentVolume + (event.deltaY < 0
 				? settings.volumeStep
 				: -settings.volumeStep)
 		));
-
 		event.preventDefault();
 		event.stopImmediatePropagation();
-
 		if (newVolume === currentVolume) return;
-
 		try {
 			player.setVolume(newVolume);
 			showOverlay(player, newVolume);
@@ -444,18 +381,14 @@
 			return;
 		}
 	}
-
 	// === DEFAULT VIDEO VOLUME ===
-
 	function applyDefaultVolume(token, videoId, attempts = 0) {
 		if (token !== defaultVolumeToken) return;
 		if (getVideoId() !== videoId) return;
 		if (!settings.enableDefaultVolume) return;
-
 		const player = getPlayer(
 			document.querySelector(PLAYER_SELECTOR)
 		);
-
 		if (player) {
 			try {
 				player.setVolume(settings.defaultVolume);
@@ -465,38 +398,26 @@
 				// Retry if the player is not ready.
 			}
 		}
-
 		if (attempts < 20) {
 			setTimeout(() => {
 				applyDefaultVolume(token, videoId, attempts + 1);
 			}, 250);
 		}
 	}
-
 	function handleNavigation() {
 		hideOverlay();
-
 		if (!settings.enableDefaultVolume) return;
-
 		const videoId = getVideoId();
-
 		if (!videoId || videoId === lastDefaultVideoId) return;
-
 		const token = ++defaultVolumeToken;
-
 		applyDefaultVolume(token, videoId);
 	}
-
 	// === INITIALIZATION ===
-
 	window.addEventListener('wheel', handleScroll, {
 		capture: true,
 		passive: false
 	});
-
 	window.addEventListener('yt-navigate-start', hideOverlay);
 	window.addEventListener('yt-navigate-finish', handleNavigation);
-
 	handleNavigation();
-
 })();
