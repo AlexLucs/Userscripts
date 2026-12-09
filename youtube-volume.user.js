@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.4.9
+// @version      1.5.0
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -19,7 +19,7 @@
 	'use strict';
 
 	// === DEFAULT SETTINGS ===
-	const SCRIPT_VERSION = '1.4.7';
+	const SCRIPT_VERSION = '1.5.0';
 	const DEFAULT_SETTINGS = {
 		volumeStep: 5,
 		enableDefaultVolume: false,
@@ -41,6 +41,8 @@
 	let defaultVolumeToken = 0;
 	let defaultVolumeRetryTimer = null;
 	let fullscreenThumbsMode = false;
+	let fullscreenThumbsSeen = false;
+	let fullscreenThumbsObserver = null;
 
 	// === SETTINGS STORAGE ===
 	function clamp(value, min, max) {
@@ -90,7 +92,9 @@
 	// === FULLSCREEN THUMBS / "MORE VIDEOS" STATE ===
 	function isPlayerFullscreen(player) {
 		if (!player) return false;
-		return Boolean(document.fullscreenElement) || player.classList.contains('ytp-fullscreen');
+		const fullscreenElement = document.fullscreenElement;
+		return player.classList.contains('ytp-fullscreen') ||
+			Boolean(fullscreenElement && (fullscreenElement === player || player.contains(fullscreenElement)));
 	}
 
 	function getFullscreenThumbsContainers(player) {
@@ -178,10 +182,49 @@
 		);
 	}
 
+	function resetFullscreenThumbsMode() {
+		fullscreenThumbsMode = false;
+		fullscreenThumbsSeen = false;
+	}
+
+	function syncFullscreenThumbsState() {
+		const player = document.querySelector(PLAYER_SELECTOR);
+		if (!isPlayerFullscreen(player)) {
+			resetFullscreenThumbsMode();
+			return;
+		}
+		if (hasAnyVisibleThumbsShelf(player)) {
+			fullscreenThumbsSeen = true;
+			fullscreenThumbsMode = true;
+		} else if (fullscreenThumbsSeen) {
+			resetFullscreenThumbsMode();
+		}
+	}
+
+	function observeFullscreenThumbs(player) {
+		if (fullscreenThumbsObserver) {
+			fullscreenThumbsObserver.disconnect();
+			fullscreenThumbsObserver = null;
+		}
+		if (!player) return;
+		fullscreenThumbsObserver = new MutationObserver(() => {
+			requestAnimationFrame(syncFullscreenThumbsState);
+		});
+		fullscreenThumbsObserver.observe(player, {
+			subtree: true,
+			childList: true,
+			attributes: true,
+			attributeFilter: ['class', 'style', 'aria-expanded', 'aria-hidden']
+		});
+	}
+
 	function handleFullscreenChange() {
 		const player = document.querySelector(PLAYER_SELECTOR);
 		if (!isPlayerFullscreen(player)) {
-			fullscreenThumbsMode = false;
+			resetFullscreenThumbsMode();
+		} else {
+			observeFullscreenThumbs(player);
+			syncFullscreenThumbsState();
 		}
 	}
 
@@ -191,13 +234,13 @@
 
 		const player = getPlayer(target) || document.querySelector(PLAYER_SELECTOR);
 		if (!isPlayerFullscreen(player)) {
-			fullscreenThumbsMode = false;
+			resetFullscreenThumbsMode();
 			return;
 		}
 
 		// Se clicou em botão de minimizar/fechar/remover relacionado à grade ou controle
 		if (isDismissThumbsButton(target) && (isMoreVideosToggleButton(target) || isMoreVideosShelfElement(target) || fullscreenThumbsMode)) {
-			fullscreenThumbsMode = false;
+			resetFullscreenThumbsMode();
 			return;
 		}
 
@@ -207,47 +250,69 @@
 			if (expandedAttr === 'true') {
 				fullscreenThumbsMode = true;
 			} else if (expandedAttr === 'false') {
-				fullscreenThumbsMode = false;
+				resetFullscreenThumbsMode();
 			} else {
 				fullscreenThumbsMode = !fullscreenThumbsMode;
 			}
+			fullscreenThumbsSeen = hasAnyVisibleThumbsShelf(player);
 			return;
 		}
 
 		if (isMoreVideosShelfElement(target)) {
 			fullscreenThumbsMode = true;
+			fullscreenThumbsSeen = true;
 		}
 	}
 
-	function shouldAllowFullscreenThumbsScroll(player, target, deltaY) {
+	function handleFullscreenThumbsShortcut(event) {
+		if (event.key?.toLowerCase() !== 'v' || event.ctrlKey || event.altKey || event.metaKey) return;
+		if (event.shiftKey) return;
+		const target = event.target;
+		if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')) return;
+		const player = document.querySelector(PLAYER_SELECTOR);
+		if (!isPlayerFullscreen(player)) return;
+		fullscreenThumbsMode = !fullscreenThumbsMode;
+		fullscreenThumbsSeen = false;
+		if (!fullscreenThumbsMode) resetFullscreenThumbsMode();
+		else {
+			requestAnimationFrame(() => {
+				if (hasAnyVisibleThumbsShelf(player)) fullscreenThumbsSeen = true;
+			});
+		}
+	}
+
+	function handleWindowScroll() {
+		const player = document.querySelector(PLAYER_SELECTOR);
 		if (!isPlayerFullscreen(player)) {
-			fullscreenThumbsMode = false;
+			resetFullscreenThumbsMode();
+			return;
+		}
+		if (fullscreenThumbsSeen && !hasAnyVisibleThumbsShelf(player)) {
+			resetFullscreenThumbsMode();
+		}
+	}
+
+	function shouldAllowFullscreenThumbsScroll(player, target) {
+		if (!isPlayerFullscreen(player)) {
+			resetFullscreenThumbsMode();
 			return false;
 		}
 
 		const shelfVisible = hasAnyVisibleThumbsShelf(player);
-
-		// Se o usuário rola para cima e a grade já não está mais visível na tela, retorna ao modo vídeo
-		if (deltaY < 0 && !shelfVisible && !isMoreVideosShelfElement(target)) {
-			fullscreenThumbsMode = false;
-			return false;
-		}
-
-		if (isMoreVideosShelfElement(target) && shelfVisible) {
+		if (shelfVisible) {
 			fullscreenThumbsMode = true;
+			fullscreenThumbsSeen = true;
+		}
+
+		if (fullscreenThumbsMode && (shelfVisible || !fullscreenThumbsSeen)) {
 			return true;
 		}
 
-		if (fullscreenThumbsMode && shelfVisible) {
-			return true;
+		if (fullscreenThumbsSeen && !shelfVisible) {
+			resetFullscreenThumbsMode();
 		}
 
-		// Sincroniza flag caso a grade tenha saído da tela
-		if (!shelfVisible) {
-			fullscreenThumbsMode = false;
-		}
-
-		return false;
+		return isMoreVideosShelfElement(target) && shelfVisible;
 	}
 
 	// === DOM HELPERS (TRUSTED TYPES SAFE) ===
@@ -953,9 +1018,9 @@
 		if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
 		if (!getVideoId()) return;
 
-		const player = getPlayer(event.target);
+		const player = getPlayer(event.target) || getPlayer(document.querySelector(PLAYER_SELECTOR));
 		if (!player) return;
-		if (shouldAllowFullscreenThumbsScroll(player, event.target, event.deltaY)) return;
+		if (shouldAllowFullscreenThumbsScroll(player, event.target)) return;
 
 		let currentVolume;
 		try {
@@ -1023,14 +1088,14 @@
 
 	function handleNavigationStart() {
 		hideOverlay();
-		fullscreenThumbsMode = false;
+		resetFullscreenThumbsMode();
 		cancelDefaultVolumeRetry();
 		defaultVolumeToken++;
 	}
 
 	function handleNavigationFinish() {
 		hideOverlay();
-		fullscreenThumbsMode = false;
+		resetFullscreenThumbsMode();
 		if (!settings.enableDefaultVolume) return;
 		const videoId = getVideoId();
 		if (!videoId || videoId === lastDefaultVideoId) return;
@@ -1044,6 +1109,8 @@
 		passive: false
 	});
 	document.addEventListener('click', handleDocumentClick, { capture: true });
+	document.addEventListener('keydown', handleFullscreenThumbsShortcut, { capture: true });
+	window.addEventListener('scroll', handleWindowScroll, { capture: true, passive: true });
 	document.addEventListener('fullscreenchange', handleFullscreenChange);
 	window.addEventListener('yt-navigate-start', handleNavigationStart);
 	window.addEventListener('yt-navigate-finish', handleNavigationFinish);
