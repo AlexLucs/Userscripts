@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.5.3
+// @version      1.5.4
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -25,7 +25,7 @@
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
 	// === DEFAULT SETTINGS ===
-	const SCRIPT_VERSION = '1.5.3';
+	const SCRIPT_VERSION = '1.5.4';
 	const DEFAULT_SETTINGS = {
 		volumeStep: 5,
 		enableDefaultVolume: false,
@@ -635,32 +635,6 @@
 		}
 	`;
 
-	// Enquanto um campo numérico estiver ativo, captura as teclas antes dos
-	// atalhos globais do YouTube. stopPropagation não cancela a digitação nativa.
-	function handleInlineEditorKeydown(event) {
-		if (!activeInlineEditor) return;
-		const editor = activeInlineEditor;
-		if (!editor.input?.isConnected) {
-			activeInlineEditor = null;
-			return;
-		}
-		if (event.key === 'Enter') {
-			event.preventDefault();
-			event.stopImmediatePropagation();
-			editor.finish(true);
-			return;
-		}
-		if (event.key === 'Escape') {
-			event.preventDefault();
-			event.stopImmediatePropagation();
-			editor.finish(false);
-			return;
-		}
-		// Deixa o navegador inserir os caracteres no input, mas impede que os
-		// atalhos globais do YouTube recebam o mesmo evento.
-		event.stopImmediatePropagation();
-	}
-
 	// === SETTINGS INTERFACE ===
 	function openSettings() {
 		try {
@@ -733,8 +707,6 @@
 					});
 
 					valueEl.replaceWith(input);
-					input.focus();
-					input.select();
 
 					function finish(commit) {
 						if (!editing) return;
@@ -748,8 +720,30 @@
 						input.replaceWith(valueEl);
 					}
 
-					activeInlineEditor = { input, finish };
+					// O listener fica no próprio input: ao contrário de um listener
+					// em window/capture, isso permite que a tecla chegue ao campo e
+					// que o navegador execute a inserção nativa dos caracteres.
+					input.addEventListener('keydown', event => {
+						if (event.key === 'Enter') {
+							event.preventDefault();
+							event.stopPropagation();
+							finish(true);
+							return;
+						}
+						if (event.key === 'Escape') {
+							event.preventDefault();
+							event.stopPropagation();
+							finish(false);
+							return;
+						}
+						// Impede que atalhos do YouTube recebam teclas digitadas,
+						// sem cancelar a ação padrão do input (digitação/setas).
+						event.stopPropagation();
+					});
 					input.addEventListener('blur', () => finish(true));
+					activeInlineEditor = { input, finish };
+					input.focus();
+					input.select();
 				}
 
 				valueEl.addEventListener('click', startEditing);
@@ -1274,7 +1268,6 @@
 		passive: false
 	});
 	document.addEventListener('click', handleDocumentClick, { capture: true });
-	window.addEventListener('keydown', handleInlineEditorKeydown, { capture: true });
 	document.addEventListener('pointerdown', handleUserVolumeInteraction, { capture: true });
 	document.addEventListener('keydown', handleUserVolumeInteraction, { capture: true });
 	document.addEventListener('keydown', handleFullscreenThumbsShortcut, { capture: true });
