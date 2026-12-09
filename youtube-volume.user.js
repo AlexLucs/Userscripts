@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.7.0
+// @version      1.7.1
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -25,7 +25,7 @@
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
 	// === DEFAULT SETTINGS ===
-	const SCRIPT_VERSION = '1.7.0';
+	const SCRIPT_VERSION = '1.7.1';
 	// Fonte única para valores padrão, limites, incrementos e unidades das configurações.
 	const SETTING_SPECS = Object.freeze({
 		volumeStep: Object.freeze({ defaultValue: 5, min: 1, max: 50, step: 1, unit: '%' }),
@@ -43,6 +43,8 @@
 	const SETTINGS_CLOSE_EVENT = 'vm-youtube-volume-close-settings';
 	const PLAYER_SELECTOR = '.html5-video-player';
 	const VOLUME_CONTROL_SELECTOR = '.ytp-volume-panel, .ytp-mute-button, .ytp-volume-slider, .ytp-volume-control';
+	const YOUTUBE_VOLUME_STORAGE_KEY = 'yt-player-volume';
+	const YOUTUBE_VOLUME_STORAGE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 	const THUMB_CARD_SELECTOR = '.ytp-modern-videowall-still, .ytp-videowall-still';
 	const THUMB_GRID_SELECTOR = '.ytp-fullscreen-grid, .ytp-fullscreen-grid-main-content, .ytp-fullscreen-grid-stills, .ytp-fullscreen-grid-stills-container, [class*="fullscreen-grid"]';
 	const THUMB_RELEVANT_SELECTOR = `${THUMB_CARD_SELECTOR}, ${THUMB_GRID_SELECTOR}, .ytp-more-videos`;
@@ -1248,6 +1250,71 @@
 		}
 	}
 
+	// Mantém a preferência nativa do YouTube sincronizada com alterações feitas pelo scroll.
+	// O YouTube armazena um envelope { data, creation, expiration } no localStorage e
+	// uma variante de sessão em sessionStorage. Preservamos campos desconhecidos.
+	function parseYouTubeVolumeEnvelope(raw) {
+		if (!raw) return {};
+		try {
+			const parsed = JSON.parse(raw);
+			return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+		} catch {
+			return {};
+		}
+	}
+
+	function parseYouTubeVolumeData(value) {
+		if (typeof value === 'string') {
+			try {
+				const parsed = JSON.parse(value);
+				return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+			} catch {
+				return {};
+			}
+		}
+		return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
+	}
+
+	function writeYouTubeVolumePreference(storage, volume, muted, storageType) {
+		const now = Date.now();
+		const envelope = parseYouTubeVolumeEnvelope(storage.getItem(YOUTUBE_VOLUME_STORAGE_KEY));
+		const previousData = parseYouTubeVolumeData(envelope.data);
+		const updatedData = {
+			...previousData,
+			volume,
+			muted: Boolean(muted)
+		};
+
+		envelope.data = storageType === 'local' || typeof envelope.data === 'string'
+			? JSON.stringify(updatedData)
+			: updatedData;
+		envelope.creation = now;
+		if (storageType === 'local') {
+			envelope.expiration = now + YOUTUBE_VOLUME_STORAGE_TTL_MS;
+		}
+		storage.setItem(YOUTUBE_VOLUME_STORAGE_KEY, JSON.stringify(envelope));
+	}
+
+	function persistYouTubeVolumePreference(volume, muted) {
+		const safeVolume = Math.max(0, Math.min(100, Math.round(Number(volume))));
+		if (!Number.isFinite(safeVolume)) return false;
+
+		let saved = false;
+		try {
+			writeYouTubeVolumePreference(window.localStorage, safeVolume, muted, 'local');
+			saved = true;
+		} catch (error) {
+			console.warn('[YouTube Volume Control] Não foi possível atualizar a preferência de volume no localStorage:', error);
+		}
+		try {
+			writeYouTubeVolumePreference(window.sessionStorage, safeVolume, muted, 'session');
+			saved = true;
+		} catch (error) {
+			console.warn('[YouTube Volume Control] Não foi possível atualizar a preferência de volume no sessionStorage:', error);
+		}
+		return saved;
+	}
+
 	// === MOUSE WHEEL CONTROL ===
 	// Controla volume apenas quando a origem real do wheel está dentro do player;
 	// no estado ACTIVE das thumbnails, preserva a rolagem nativa do YouTube.
@@ -1290,6 +1357,17 @@
 			if (newVolume > 0 && isMuted && typeof player.unMute === 'function') {
 				player.unMute();
 				isMuted = false;
+			}
+			if (newVolume !== currentVolume) {
+				let actualVolume = newVolume;
+				try {
+					const reportedVolume = player.getVolume();
+					if (Number.isFinite(reportedVolume)) actualVolume = reportedVolume;
+					if (typeof player.isMuted === 'function') isMuted = Boolean(player.isMuted());
+				} catch {
+					// Usa os valores calculados se o player deixar de responder após setVolume().
+				}
+				persistYouTubeVolumePreference(actualVolume, isMuted);
 			}
 			showOverlay(player, newVolume, isMuted);
 		} catch {
