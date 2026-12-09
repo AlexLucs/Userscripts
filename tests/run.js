@@ -764,6 +764,34 @@ test('indicadores usam atributo próprio em vez de id repetido', () => {
   assert.match(extractFunction('createOverlayElement'), /\[OVERLAY_ATTRIBUTE\]: '1'/);
 });
 
+// --- Release automatizado -----------------------------------------------------------
+
+const { extractReleaseNotes } = require(path.join(ROOT, 'scripts', 'release-notes.js'));
+
+test('notas do release extraem apenas a seção da versão pedida', () => {
+  const sample = '# Changelog\n\n## [Não publicado]\n\n## [2.0.0] - 2027-01-01\n\n### Corrigido\n- Item A.\n\n## [1.9.0]\n- Item B.\n';
+  assert.equal(extractReleaseNotes(sample, '2.0.0'), '### Corrigido\n- Item A.');
+  assert.equal(extractReleaseNotes(sample, '1.9.0'), '- Item B.');
+  assert.equal(extractReleaseNotes(sample, '1.9'), null, 'não aceita prefixo de versão');
+  assert.equal(extractReleaseNotes(sample, '3.0.0'), null);
+});
+
+test('a versão atual tem notas de release no CHANGELOG', () => {
+  assert.ok(extractReleaseNotes(changelog, packageInfo.version));
+});
+
+test('workflow publica o release só a partir de main validado e com permissão restrita ao job', () => {
+  const workflow = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'validate.yml'), 'utf8');
+  const releaseJob = workflow.slice(workflow.indexOf('\n  release:'));
+  assert.match(workflow, /^permissions:\n  contents: read$/m);
+  assert.match(releaseJob, /needs: validate/);
+  assert.match(releaseJob, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(releaseJob, /contents: write/);
+  assert.match(releaseJob, /git push origin "HEAD:refs\/heads\/release"/);
+  assert.doesNotMatch(releaseJob, /git push[^\n]*--force/);
+  assert.match(releaseJob, /gh release create "\$TAG" youtube-volume\.user\.js/);
+});
+
 // --- Inicialização completa em ambiente simulado -----------------------------------------
 
 test('o userscript inicializa e registra seus ouvintes sem erros', () => {

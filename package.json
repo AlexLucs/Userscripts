@@ -6,7 +6,7 @@
   "license": "MIT",
   "author": "AlexLucs",
   "scripts": {
-    "check": "node --check youtube-volume.user.js",
+    "check": "node --check youtube-volume.user.js && node --check scripts/release-notes.js",
     "test": "node tests/run.js",
     "validate": "npm run check && npm test"
   },

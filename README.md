@@ -126,17 +126,26 @@ A suíte `tests/run.js` extrai as funções reais do userscript pelo nome e as e
 
 O executor lista todas as falhas ao final e retorna código de saída diferente de zero quando algum teste falha.
 
-O workflow `.github/workflows/validate.yml` executa a verificação de sintaxe e a suíte de testes em pushes e pull requests, com permissão somente de leitura no repositório. Os testes automatizados não substituem testes manuais na interface real do YouTube; seletores, eventos e persistência interna continuam sujeitos a alterações do site.
+O workflow `.github/workflows/validate.yml` executa a verificação de sintaxe e a suíte de testes em pushes e pull requests, com permissão somente de leitura. Em `main`, um segundo job publica a versão (veja [Publicação de versões](#publicação-de-versões)). Os testes automatizados não substituem testes manuais na interface real do YouTube; seletores, eventos e persistência interna continuam sujeitos a alterações do site.
 
 ## Publicação de versões
 
-O desenvolvimento acontece em `main`. Os gerenciadores de userscripts buscam atualizações no branch `release`, que deve receber apenas versões prontas:
+O desenvolvimento acontece em `main`. Os gerenciadores de userscripts buscam atualizações no branch `release`, que recebe apenas versões prontas. A publicação é feita pelo GitHub Actions:
 
-1. Atualize a versão em `@version`, `SCRIPT_VERSION`, `package.json` e no `CHANGELOG.md` (os testes exigem que as quatro coincidam).
-2. Execute `npm run validate`.
-3. Publique: `git push origin main:release`.
+1. Atualize a versão em `@version`, `SCRIPT_VERSION`, `package.json` e no `CHANGELOG.md`, com uma seção `## [X.Y.Z] - AAAA-MM-DD` preenchida (os testes exigem que as quatro coincidam).
+2. Execute `npm run validate` localmente.
+3. Faça push em `main`.
 
-> Ao migrar da 1.8.0, crie o branch `release` antes ou logo depois de publicar a 1.9.0 em `main`. Instalações da 1.8.0 ainda consultam `main`, recebem a 1.9.0 e, a partir dela, passam a consultar `release`; se o branch não existir, as atualizações seguintes falharão.
+Depois que o job `validate` passa em um push para `main`, o job `release` verifica se a tag `vX.Y.Z` já existe. Se não existir, ele:
+
+- atualiza o branch `release` com o commit validado (sem `--force`: se `release` tiver divergido de `main`, o job falha em vez de sobrescrever);
+- cria a tag `vX.Y.Z` e um GitHub Release com as notas da seção correspondente do `CHANGELOG.md` e o `youtube-volume.user.js` anexado.
+
+Pushes em `main` que não mudam a versão não publicam nada. O job também pode ser disparado manualmente em **Actions → Validate and release userscript → Run workflow** no branch `main`.
+
+> O branch `release` é criado automaticamente na primeira execução. Instalações da 1.8.0 ainda consultam `main`, recebem a 1.9.0 e, a partir dela, passam a consultar `release`.
+>
+> Se o repositório usar regras de proteção que bloqueiem pushes do `GITHUB_TOKEN` no branch `release`, ou se as permissões padrão do workflow estiverem restritas a leitura nas configurações da organização, o job de release falhará até que isso seja liberado.
 
 ## Estrutura do projeto
 
@@ -145,6 +154,7 @@ youtube-volume.user.js       # Userscript distribuído
 README.md                    # Documentação
 CHANGELOG.md                 # Histórico de versões
 context.md                   # Contexto técnico e decisões do projeto
+scripts/release-notes.js     # Extrai as notas de uma versão do CHANGELOG
 LICENSE                      # Licença MIT
 package.json                 # Comandos de validação sem dependências externas
 tests/run.js                 # Testes automatizados

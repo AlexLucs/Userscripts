@@ -18,7 +18,8 @@ Controlar o volume dos vídeos do YouTube com a roda do mouse sobre o player, co
 youtube-volume.user.js         Userscript (IIFE, 'use strict')
 tests/run.js                   Testes de regressão (Node ≥ 20, sem dependências)
 package.json                   Scripts check / test / validate
-.github/workflows/validate.yml CI: sintaxe + testes (contents: read)
+.github/workflows/validate.yml CI: sintaxe + testes; em main, job de release
+scripts/release-notes.js       Extrai a seção de uma versão do CHANGELOG
 README.md                      Documentação de uso e desenvolvimento
 CHANGELOG.md                   Histórico (Keep a Changelog simplificado)
 context.md                     Este documento
@@ -51,7 +52,7 @@ LICENSE                        MIT
 5. **O modo de thumbnails é ativado explicitamente** (botão "Mais vídeos" ou tecla `V`); a mera presença da grade no DOM não muda o comportamento da roda.
 6. **Fechamento antes de alternância** no clique, e detecção por rótulo acessível ou classe com limite de palavra, nunca por `textContent` (que contém títulos de vídeos).
 7. **Isolamento da interface:** Shadow DOM `closed`, estilos com `!important` via `setProperty`, nenhum `innerHTML`. O editor numérico fica fora do shadow para receber dígitos sem acionar atalhos do YouTube. Eventos de teclado do modal param no host.
-8. **Distribuição pelo branch `release`.** `@updateURL`/`@downloadURL` apontam para `release`; `main` é desenvolvimento.
+8. **Distribuição pelo branch `release`.** `@updateURL`/`@downloadURL` apontam para `release`; `main` é desenvolvimento. O branch é atualizado só pelo CI, quando a versão muda, sempre por fast-forward.
 
 ## Constantes ajustáveis
 
@@ -74,13 +75,13 @@ LICENSE                        MIT
 
 ## Fluxo de publicação
 
-1. Atualizar a versão nos quatro lugares e registrar as mudanças no `CHANGELOG.md`.
+1. Atualizar a versão nos quatro lugares e registrar as mudanças em uma seção `## [X.Y.Z] - data` do `CHANGELOG.md`.
 2. `npm run validate`.
-3. Commit em `main` → `git push origin main:release`.
+3. Push em `main`. O job `release` (só em `main`, depois de `validate`, com `contents: write` apenas nele) publica se a tag `vX.Y.Z` não existir: push fast-forward para `release`, tag e GitHub Release com notas do CHANGELOG e o userscript anexado. Sem mudança de versão, nada é publicado. Também pode ser disparado manualmente (`workflow_dispatch`).
 
 ## Pendências e pontos a verificar manualmente
 
-- [ ] **Criar o branch `release`** (`git push origin main:release`) ao publicar a 1.9.0. Instalações da 1.8.0 recebem a 1.9.0 por `main` e passam a consultar `release` a partir dela.
+- [ ] Confirmar que a primeira execução do job `release` criou o branch `release`, a tag `v1.9.0` e o GitHub Release. Se falhar por permissão, liberar "Read and write permissions" para workflows nas configurações do repositório ou ajustar regras de proteção do branch `release`.
 - [ ] Calibrar `WHEEL_NOTCH_MIN_PIXELS`/`WHEEL_PIXELS_PER_STEP` no Firefox com mouse e touchpad; o Firefox pode reportar a roda em pixels (≈48 px/clique) ou linhas.
 - [ ] Confirmar que os atalhos do YouTube escutam o teclado na fase de bolha; se usarem captura, o `stopPropagation()` no host do modal não basta.
 - [ ] Confirmar que, em tela cheia, a roda nos limites realmente abriria a grade nativa (motivação do consumo do evento).

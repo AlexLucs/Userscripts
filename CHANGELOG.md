@@ -27,6 +27,7 @@ O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachange
 - `@match` restrito a `https://www.youtube.com/*`.
 - `@updateURL` e `@downloadURL` passaram a apontar para o branch `release`, para que alterações em `main` não sejam distribuídas automaticamente.
 - Workflow do GitHub Actions com `permissions: contents: read` e `persist-credentials: false`.
+- Publicação automatizada: depois da validação em `main`, um job de release atualiza o branch `release`, cria a tag `vX.Y.Z` e um GitHub Release com as notas do CHANGELOG e o userscript anexado, sempre que a versão do `package.json` ainda não tiver tag. Notas extraídas por `scripts/release-notes.js`.
 
 ### Refatorado
 - `openSettings()` dividido em `openInlineNumberEditor()`, `createEditableValue()`, `createRangeSettingControl()`, `handleSettingsTab()` e `applySettingsStylesheet()`; `setImportantStyles()` e `focusElement()` movidos para o escopo do módulo.

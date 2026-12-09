@@ -1,10 +1,11 @@
-name: Validate userscript
+name: Validate and release userscript
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
-# O workflow só lê o repositório; nenhum token com permissão de escrita é necessário.
+# Padrão somente leitura; o job de release eleva a permissão apenas para si.
 permissions:
   contents: read
 
@@ -25,3 +26,62 @@ jobs:
         run: npm run check
       - name: Run regression tests
         run: npm test
+
+  # Publica uma versão quando main é validado e a versão do package.json ainda não tem tag:
+  # atualiza o branch release (consultado pelos gerenciadores de userscripts),
+  # cria a tag vX.Y.Z e o GitHub Release com as notas do CHANGELOG e o userscript anexado.
+  # Pushes em main sem mudança de versão não publicam nada.
+  release:
+    needs: validate
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Read version
+        id: version
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Check whether the version was already released
+        id: check
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then
+            echo "A tag $TAG já existe; nada a publicar."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build release notes from CHANGELOG
+        if: steps.check.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: node scripts/release-notes.js "$VERSION" "$RUNNER_TEMP/release-notes.md"
+      - name: Update release branch
+        if: steps.check.outputs.release == 'true'
+        # Sem --force: se release divergir de main, o job falha em vez de sobrescrever.
+        run: git push origin "HEAD:refs/heads/release"
+      - name: Create tag and GitHub Release
+        if: steps.check.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          gh release create "$TAG" youtube-volume.user.js \
+            --target "$GITHUB_SHA" \
+            --title "YouTube Volume Control on Scroll $TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
