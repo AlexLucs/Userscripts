@@ -37,7 +37,7 @@ O incremento padrão é de 5 pontos percentuais por clique da roda. O valor pode
 
 Rodas convencionais geram um passo por clique. Touchpads e rodas de alta resolução, que emitem muitos deslocamentos pequenos, acumulam cerca de 60 px de rolagem por passo; enquanto o gesto ainda não completou um passo, a página não rola sob o player.
 
-O userscript só intercepta o evento quando consegue aplicar a alteração. Nos limites de 0% e 100%, fora da tela cheia, não consome o evento, permitindo que a página continue rolando. Em tela cheia, o evento é consumido também nos limites e o indicador é exibido, para que a rolagem não abra a grade nativa de "Mais vídeos". Rolagens horizontais e eventos modificados por Ctrl, Shift, Alt ou Meta não são usados para controlar o volume.
+Com o ponteiro sobre o player, a roda controla apenas o volume: nos limites de 0% e 100%, o volume permanece no limite, o indicador é exibido e a página não rola (em tela cheia, a rolagem também não abre a grade nativa de "Mais vídeos"). Se o player recusar a alteração (`setVolume()` falhar ou o volume reportado não mudar), o evento é devolvido ao navegador. Rolagens horizontais e eventos modificados por Ctrl, Shift, Alt ou Meta não são usados para controlar o volume; para rolar a página, mova o ponteiro para fora do player.
 
 ### Thumbnails em tela cheia
 
@@ -65,7 +65,7 @@ Abra o menu do gerenciador de userscripts e selecione **Configurações do contr
 
 Os valores numéricos podem ser alterados clicando no percentual/valor ao lado do slider ou focando esse controle e pressionando Enter ou Espaço. Durante a edição, Enter confirma, Esc cancela e Tab confirma e move o foco para o próximo controle. Redimensionar a janela confirma e fecha o editor.
 
-Enquanto o painel está aberto, as teclas pressionadas nele não acionam os atalhos do YouTube. O painel também pode ser aberto com o player em tela cheia.
+Enquanto o painel está aberto, teclas, cliques e a roda do mouse usados nele não chegam aos controles do YouTube nem alteram o volume. O painel também pode ser aberto com o player em tela cheia.
 
 **Comportamento do volume padrão automático:** quando ativado, o valor configurado é aplicado temporariamente ao player ao abrir cada vídeo. Essa operação não grava o valor em `yt-player-volume`; a preferência nativa do YouTube permanece preservada. Uma interação manual de volume (scroll, controles do player ou os atalhos ↑, ↓ e M) cancela tentativas automáticas ainda pendentes.
 
@@ -77,7 +77,7 @@ As configurações do userscript são guardadas pelo gerenciador por meio de `GM
 
 Quando o volume é alterado manualmente pelo scroll, o script também atualiza a preferência interna `yt-player-volume` em `localStorage` e `sessionStorage`. A gravação é agrupada: uma sequência rápida de rolagens grava apenas o valor final, cerca de 300 ms depois do último evento, e qualquer valor pendente é gravado ao navegar para outro vídeo ou sair da página.
 
-A atualização só acontece em registros que já existem e cujo formato é reconhecido, preservando campos adicionais. O userscript não cria o registro quando ele não existe: nesse caso, a preferência passa a ser sincronizada depois que o próprio YouTube gravá-la (por exemplo, após um ajuste de volume pelo controle nativo). Formatos desconhecidos ou inválidos também não são substituídos.
+A atualização só acontece em registros que já existem e cujo formato é reconhecido (`data` com `volume` numérico entre 0 e 100 e, se presente, `muted` booleano), preservando campos adicionais. Se o player não confirmar o volume aplicado, nada é gravado; se o estado de mudo não puder ser lido, o valor de `muted` já salvo é mantido. O userscript não cria o registro quando ele não existe: nesse caso, a preferência passa a ser sincronizada depois que o próprio YouTube gravá-la (por exemplo, após um ajuste de volume pelo controle nativo). Formatos desconhecidos ou inválidos também não são substituídos.
 
 `yt-player-volume` é uma estrutura interna do YouTube, não uma API pública estável. O YouTube pode alterar seu formato ou comportamento em atualizações futuras. Se isso acontecer, a persistência poderá deixar de funcionar até que o novo formato seja analisado. O funcionamento do áudio e o volume em memória continuam dependendo do player do YouTube.
 
@@ -115,7 +115,8 @@ A suíte `tests/run.js` extrai as funções reais do userscript pelo nome e as e
 - Persistência de volume e mudo, preservação de metadados, não criação de registros ausentes e não sobrescrita de formatos desconhecidos.
 - Agrupamento (debounce) e gravação imediata (flush) da preferência.
 - Acumulador da roda para touchpads e rodas convencionais.
-- `handleWheel()`: sucesso, falhas de `setVolume()`, limites dentro e fora da tela cheia, mudo e thumbnails ativas.
+- `handleWheel()`: sucesso, falhas de `setVolume()` e da confirmação, limites (0% e 100%, com e sem tela cheia), mudo conhecido e desconhecido, rolagem sobre o modal e thumbnails ativas.
+- Prazo autônomo do estado de abertura da grade.
 - Detecção dos botões de alternância e de fechamento da grade e a ordem de avaliação no clique.
 - Seleção do player (tela cheia, `#movie_player`, players auxiliares e invisíveis).
 - Filtro e opções do `MutationObserver`.
@@ -126,7 +127,7 @@ A suíte `tests/run.js` extrai as funções reais do userscript pelo nome e as e
 
 O executor lista todas as falhas ao final e retorna código de saída diferente de zero quando algum teste falha.
 
-O workflow `.github/workflows/validate.yml` executa a verificação de sintaxe e a suíte de testes em pushes e pull requests, com permissão somente de leitura. Em `main`, um segundo job publica a versão (veja [Publicação de versões](#publicação-de-versões)). Os testes automatizados não substituem testes manuais na interface real do YouTube; seletores, eventos e persistência interna continuam sujeitos a alterações do site.
+O workflow `.github/workflows/validate.yml` executa a verificação de sintaxe e a suíte de testes em pushes e pull requests, com permissão somente de leitura. Em `main`, um segundo job publica a versão (veja [Publicação de versões](#publicação-de-versões)). As actions usadas são fixadas pelo SHA completo do commit, e o `.github/dependabot.yml` abre PRs mensais para atualizá-las. Os testes automatizados não substituem testes manuais na interface real do YouTube; seletores, eventos e persistência interna continuam sujeitos a alterações do site.
 
 ## Publicação de versões
 
@@ -143,8 +144,6 @@ Depois que o job `validate` passa em um push para `main`, o job `release` verifi
 
 Pushes em `main` que não mudam a versão não publicam nada. O job também pode ser disparado manualmente em **Actions → Validate and release userscript → Run workflow** no branch `main`.
 
-> O branch `release` é criado automaticamente na primeira execução. Instalações da 1.8.0 ainda consultam `main`, recebem a 1.9.0 e, a partir dela, passam a consultar `release`.
->
 > Se o repositório usar regras de proteção que bloqueiem pushes do `GITHUB_TOKEN` no branch `release`, ou se as permissões padrão do workflow estiverem restritas a leitura nas configurações da organização, o job de release falhará até que isso seja liberado.
 
 ## Estrutura do projeto
@@ -155,6 +154,7 @@ README.md                    # Documentação
 CHANGELOG.md                 # Histórico de versões
 context.md                   # Contexto técnico e decisões do projeto
 scripts/release-notes.js     # Extrai as notas de uma versão do CHANGELOG
+.github/dependabot.yml       # Atualizações das GitHub Actions
 LICENSE                      # Licença MIT
 package.json                 # Comandos de validação sem dependências externas
 tests/run.js                 # Testes automatizados

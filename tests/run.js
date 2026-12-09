@@ -217,7 +217,7 @@ function makePersistenceContext(local, session, extra = {}) {
   const ctx = load({
     consts: ['LOG_PREFIX', 'YOUTUBE_VOLUME_STORAGE_KEY', 'YOUTUBE_VOLUME_STORAGE_TTL_MS', 'VOLUME_WRITE_RESULT', 'PERSIST_DEBOUNCE_MS'],
     vars: { warnedVolumeStorageTypes: new Set(), pendingVolumePreference: null, persistVolumeTimer: null },
-    functions: ['isPlainRecord', 'writeYouTubeVolumePreference', 'warnVolumeStorageOnce', 'persistYouTubeVolumePreference',
+    functions: ['isPlainRecord', 'isRecognizedVolumeData', 'writeYouTubeVolumePreference', 'warnVolumeStorageOnce', 'persistYouTubeVolumePreference',
       'schedulePersistYouTubeVolumePreference', 'flushPendingVolumePreference'],
     globals: {
       window: { localStorage: local, sessionStorage: session },
@@ -299,6 +299,34 @@ test('falha em um armazenamento não impede atualização do outro', () => {
   assert.equal(JSON.parse(session.raw('yt-player-volume')).data.volume, 61);
 });
 
+test('mudo desconhecido preserva o valor já gravado', () => {
+  const local = createStorage({ 'yt-player-volume': JSON.stringify({ data: JSON.stringify({ volume: 28, muted: true }), creation: 1 }) });
+  const session = createStorage({ 'yt-player-volume': JSON.stringify({ data: { volume: 28 }, creation: 1 }) });
+  const ctx = makePersistenceContext(local, session);
+  assert.equal(ctx.persistYouTubeVolumePreference(50, null), true);
+  assert.deepEqual(JSON.parse(JSON.parse(local.raw('yt-player-volume')).data), { volume: 50, muted: true });
+  assert.deepEqual({ ...JSON.parse(session.raw('yt-player-volume')).data }, { volume: 50 });
+  assert.equal(ctx.persistYouTubeVolumePreference(51, 'sim'), true, 'valor não booleano é tratado como desconhecido');
+  assert.equal(JSON.parse(JSON.parse(local.raw('yt-player-volume')).data).muted, true);
+});
+
+test('data sem volume numérico válido ou com muted não booleano é rejeitado', () => {
+  const samples = [
+    { data: { foo: 1 } },
+    { data: { volume: '30', muted: false } },
+    { data: { volume: 130, muted: false } },
+    { data: JSON.stringify({ volume: 30, muted: 'no' }) },
+    { data: JSON.stringify([30]) }
+  ];
+  for (const sample of samples) {
+    const raw = JSON.stringify(sample);
+    const local = createStorage({ 'yt-player-volume': raw });
+    const ctx = makePersistenceContext(local, createStorage());
+    assert.equal(ctx.persistYouTubeVolumePreference(40, false), false, raw);
+    assert.equal(local.raw('yt-player-volume'), raw);
+  }
+});
+
 test('exceção do storage é tratada sem interromper o outro armazenamento', () => {
   const { session } = knownEnvelopes();
   const throwing = { getItem() { throw new Error('SecurityError'); } };
@@ -369,20 +397,28 @@ test('mudança de direção e pausa longa reiniciam o acúmulo', () => {
 
 function runWheel({
   volume = 25, muted = false, deltaY = -100, deltaMode = 0, setVolumeError = false,
-  setVolumeNoop = false, thumbs = false, fullscreen = false, events = 1
+  setVolumeNoop = false, confirmError = false, mutedApi = 'ok', thumbs = false, fullscreen = false,
+  fromSettings = false, events = 1
 } = {}) {
   const state = {
     volume, muted, prevented: 0, stopped: 0, scheduled: null, overlay: null, warnings: [], manual: 0
   };
+  let setCalled = false;
   const player = {
-    getVolume() { return state.volume; },
+    getVolume() {
+      if (confirmError && setCalled) throw new Error('leitura indisponível');
+      return state.volume;
+    },
     setVolume(value) {
       if (setVolumeError) throw new Error('falha simulada');
+      setCalled = true;
       if (!setVolumeNoop) state.volume = value;
     },
-    isMuted() { return state.muted; },
     unMute() { state.muted = false; }
   };
+  if (mutedApi === 'ok') player.isMuted = () => state.muted;
+  else if (mutedApi === 'throws') player.isMuted = () => { throw new Error('indisponível'); };
+  else if (mutedApi === 'invalid') player.isMuted = () => 'talvez';
   const ctx = load({
     consts: ['LOG_PREFIX', 'VOLUME_CHANGE_EPSILON', 'WHEEL_NOTCH_MIN_PIXELS', 'WHEEL_PIXELS_PER_STEP', 'WHEEL_IDLE_RESET_MS'],
     vars: { wheelAccumulatedPixels: 0, wheelLastEventAt: 0 },
@@ -390,6 +426,7 @@ function runWheel({
     globals: {
       Date: { now: () => 1000 },
       getVideoId: () => 'video-1',
+      isFromSettingsUi: () => fromSettings,
       getPlayerFromEvent: () => player,
       resolveThumbsWheelMode: () => thumbs,
       isPlayerFullscreen: () => fullscreen,
@@ -436,21 +473,56 @@ test('wheel não é consumido quando setVolume falha ou não altera o volume', (
   }
 });
 
-test('nos limites fora da tela cheia o wheel não é consumido', () => {
-  const up = runWheel({ volume: 100, deltaY: -100 });
-  const down = runWheel({ volume: 0, deltaY: 100 });
-  for (const state of [up, down]) {
-    assert.equal(state.prevented, 0);
-    assert.equal(state.scheduled, null);
-    assert.equal(state.overlay, null);
+test('nos limites o wheel é consumido, mantém o volume e exibe o indicador, com ou sem tela cheia', () => {
+  for (const fullscreen of [false, true]) {
+    const down = runWheel({ volume: 0, deltaY: 100, fullscreen });
+    const up = runWheel({ volume: 100, deltaY: -100, fullscreen });
+    assert.equal(down.volume, 0);
+    assert.equal(up.volume, 100);
+    for (const state of [down, up]) {
+      assert.equal(state.prevented, 1);
+      assert.equal(state.stopped, 1);
+      assert.equal(state.scheduled, null, 'nada é gravado no limite');
+      assert.equal(state.manual, 0);
+    }
+    assert.deepEqual(down.overlay, [0, false]);
+    assert.deepEqual(up.overlay, [100, false]);
   }
 });
 
-test('nos limites em tela cheia o wheel é consumido e o indicador é exibido', () => {
-  const state = runWheel({ volume: 0, deltaY: 100, fullscreen: true });
+test('rolagens repetidas em 0% continuam presas em 0% sem rolar a página', () => {
+  const state = runWheel({ volume: 0, deltaY: 100, events: 5 });
+  assert.equal(state.volume, 0);
+  assert.equal(state.prevented, 5);
+});
+
+test('indicador no limite mostra mudo quando o player está mudo', () => {
+  assert.deepEqual(runWheel({ volume: 0, deltaY: 100, muted: true }).overlay, [0, true]);
+});
+
+test('sem confirmação do volume, o evento é consumido mas nada é persistido', () => {
+  const state = runWheel({ volume: 25, confirmError: true });
+  assert.equal(state.volume, 30);
   assert.equal(state.prevented, 1);
   assert.equal(state.scheduled, null);
-  assert.deepEqual(state.overlay, [0, false]);
+  assert.deepEqual(state.overlay, [30, false]);
+  assert.equal(state.manual, 1);
+  assert.equal(state.warnings.length, 1);
+});
+
+test('mudo desconhecido não é gravado como falso', () => {
+  for (const mutedApi of ['missing', 'throws', 'invalid']) {
+    const state = runWheel({ volume: 25, mutedApi });
+    assert.deepEqual(state.scheduled, [30, null], mutedApi);
+    assert.deepEqual(state.overlay, [30, false], mutedApi);
+  }
+});
+
+test('rolagem sobre o modal de configurações não altera o volume', () => {
+  const state = runWheel({ volume: 25, fromSettings: true });
+  assert.equal(state.volume, 25);
+  assert.equal(state.prevented, 0);
+  assert.equal(state.overlay, null);
 });
 
 test('wheel mantém rolagem nativa quando as thumbnails estão ativas', () => {
@@ -524,6 +596,7 @@ test('clique no botão de fechar encerra o modo sem passar pela alternância', (
     globals: {
       Element: FakeElement,
       getEventTargetElement: () => closeButton,
+      isFromSettingsUi: () => false,
       getPlayerFromEvent: () => ({}),
       getCurrentPlayer: () => ({}),
       isPlayerFullscreen: () => true,
@@ -533,6 +606,71 @@ test('clique no botão de fechar encerra o modo sem passar pela alternância', (
   });
   ctx.handleDocumentClick({});
   assert.deepEqual(calls, { reset: 1, nextFrame: 0 });
+});
+
+test('cliques no modal de configurações são ignorados pela lógica da grade', () => {
+  const calls = { reset: 0, nextFrame: 0 };
+  const ctx = load({
+    consts: [...gridConsts, 'THUMBS_STATE'],
+    vars: { fullscreenThumbsState: 'active' },
+    functions: ['getControlLabel', 'getMoreVideosButton', 'isDismissThumbsButton', 'handleDocumentClick'],
+    globals: {
+      Element: FakeElement,
+      getEventTargetElement: () => new FakeElement('div', { attrs: { id: 'vm-youtube-settings' } }),
+      isFromSettingsUi: () => true,
+      getPlayerFromEvent: () => ({}),
+      getCurrentPlayer: () => ({}),
+      isPlayerFullscreen: () => true,
+      resetFullscreenThumbsMode() { calls.reset++; },
+      withFullscreenPlayerNextFrame() { calls.nextFrame++; }
+    }
+  });
+  ctx.handleDocumentClick({});
+  assert.deepEqual(calls, { reset: 0, nextFrame: 0 });
+});
+
+// --- Prazo de abertura da grade -------------------------------------------------
+
+function makeOpeningTimeoutContext() {
+  const timers = new Map();
+  let nextId = 1;
+  let syncs = 0;
+  const ctx = load({
+    consts: ['THUMBS_STATE', 'THUMBS_OPEN_TIMEOUT_MS', 'THUMBS_EXIT_CHECK_DELAY_MS'],
+    vars: {
+      fullscreenThumbsState: 'opening', fullscreenThumbsActivatedAt: 1, fullscreenThumbsOpeningTimer: null,
+      fullscreenThumbsSyncTimer: null, fullscreenThumbsSyncFrame: null,
+      fullscreenThumbsObserver: null, fullscreenThumbsObservedPlayer: null
+    },
+    functions: ['cancelThumbsOpeningTimeout', 'scheduleThumbsOpeningTimeout', 'markFullscreenThumbsActive', 'resetFullscreenThumbsMode'],
+    globals: {
+      setTimeout(callback, delay) { const id = nextId++; timers.set(id, { callback, delay }); return id; },
+      clearTimeout(id) { timers.delete(id); },
+      cancelAnimationFrame() {},
+      syncFullscreenThumbsState() { syncs++; }
+    }
+  });
+  return { ctx, timers, syncs: () => syncs };
+}
+
+test('estado OPENING agenda a própria verificação de prazo', () => {
+  const { ctx, timers, syncs } = makeOpeningTimeoutContext();
+  ctx.scheduleThumbsOpeningTimeout();
+  assert.equal(timers.size, 1);
+  const [{ callback, delay }] = timers.values();
+  assert.ok(delay > ctx.__get('THUMBS_OPEN_TIMEOUT_MS'));
+  callback();
+  assert.equal(syncs(), 1);
+});
+
+test('prazo de abertura é cancelado ao ativar ou encerrar o modo', () => {
+  for (const action of ['markFullscreenThumbsActive', 'resetFullscreenThumbsMode']) {
+    const { ctx, timers } = makeOpeningTimeoutContext();
+    ctx.scheduleThumbsOpeningTimeout();
+    ctx[action]();
+    assert.equal(timers.size, 0, action);
+    assert.equal(ctx.__get('fullscreenThumbsOpeningTimer'), null, action);
+  }
 });
 
 // --- Seleção do player -----------------------------------------------------------
@@ -750,6 +888,10 @@ test('modal associa labels, isola teclado e contém o foco', () => {
   assert.match(openSettings, /for \(const type of \['keydown', 'keyup', 'keypress'\]\)/);
   assert.match(openSettings, /event\.stopPropagation\(\)/);
   assert.match(openSettings, /getSettingsMountRoot\(\)/);
+  assert.match(openSettings, /for \(const type of SETTINGS_ISOLATED_POINTER_EVENTS\)/);
+  assert.match(extractFunction('openInlineNumberEditor'), /SETTINGS_ISOLATED_POINTER_EVENTS/);
+  const isolated = vm.runInNewContext(`${extractConst('SETTINGS_ISOLATED_POINTER_EVENTS')}; SETTINGS_ISOLATED_POINTER_EVENTS`);
+  for (const type of ['click', 'pointerdown', 'wheel']) assert.ok(isolated.includes(type), type);
   assert.match(extractFunction('createRangeSettingControl'), /createEl\('label', \{ for: inputId/);
   assert.match(extractFunction('handleSettingsTab'), /shadow\.activeElement/);
   assert.match(extractFunction('openInlineNumberEditor'), /addEventListener\('resize', onResize\)/);
@@ -790,6 +932,15 @@ test('workflow publica o release só a partir de main validado e com permissão 
   assert.match(releaseJob, /git push origin "HEAD:refs\/heads\/release"/);
   assert.doesNotMatch(releaseJob, /git push[^\n]*--force/);
   assert.match(releaseJob, /gh release create "\$TAG" youtube-volume\.user\.js/);
+});
+
+test('actions do workflow são fixadas por SHA completo e acompanhadas pelo Dependabot', () => {
+  const workflow = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'validate.yml'), 'utf8');
+  const uses = [...workflow.matchAll(/uses:\s*(\S+)/g)].map(match => match[1]);
+  assert.ok(uses.length >= 4);
+  for (const ref of uses) assert.match(ref, /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, ref);
+  const dependabot = fs.readFileSync(path.join(ROOT, '.github', 'dependabot.yml'), 'utf8');
+  assert.match(dependabot, /package-ecosystem: github-actions/);
 });
 
 // --- Inicialização completa em ambiente simulado -----------------------------------------

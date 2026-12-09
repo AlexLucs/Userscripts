@@ -1,0 +1,9 @@
+# Mantém as GitHub Actions do workflow atualizadas, preservando a fixação por SHA.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: ci

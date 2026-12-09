@@ -5,6 +5,22 @@ O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachange
 
 ## [Não publicado]
 
+## [1.9.1] - 2026-12-09
+
+### Corrigido
+- Com o ponteiro sobre o player, a roda nos limites de 0% e 100% não rola mais a página: o evento é consumido, o volume permanece no limite e o indicador é exibido, com ou sem tela cheia.
+- Em tela cheia, rolar sobre o modal de configurações (montado dentro do player) não altera mais o volume, e cliques ou eventos de ponteiro no modal e no editor numérico não chegam aos controles do YouTube.
+- Quando `setVolume()` é aceito mas a leitura posterior de `getVolume()` falha, o valor pedido não é mais tratado como confirmado: o evento é consumido, o indicador mostra o valor pedido e nada é gravado em `yt-player-volume`.
+- Estado de mudo desconhecido (`isMuted()` ausente, com exceção ou com retorno não booleano) não é mais gravado como "não mudo"; o valor já salvo em `yt-player-volume` é preservado.
+- O estado OPENING da grade de thumbnails agenda a própria verificação de prazo e é encerrado mesmo sem novos eventos de scroll ou mutação.
+
+### Alterado
+- `yt-player-volume` só é atualizado quando `data` contém `volume` numérico entre 0 e 100 e, se presente, `muted` booleano.
+- `actions/checkout` (v4.2.2) e `actions/setup-node` (v4.4.0) fixados por SHA completo no workflow; adicionado `.github/dependabot.yml` para propor atualizações mensais das actions.
+
+### Testes
+- Novos testes para os limites dentro e fora da tela cheia, rolagens repetidas em 0%, falha de confirmação do volume, mudo desconhecido, validação de `data`, isolamento do modal (roda e cliques), prazo de abertura da grade e fixação das actions por SHA.
+
 ## [1.9.0] - 2026-12-09
 
 ### Corrigido

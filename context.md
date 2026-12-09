@@ -3,7 +3,7 @@
 Documento de contexto técnico do projeto: o que é, como está organizado, quais decisões já foram tomadas e o que ainda precisa ser verificado. Serve de ponto de partida para retomar o trabalho (por uma pessoa ou por uma IA) sem reler todo o histórico.
 
 - **Repositório:** https://github.com/AlexLucs/Userscripts
-- **Versão atual:** 1.9.0 (2026-12-09)
+- **Versão atual:** 1.9.1 (2026-12-09)
 - **Arquivo distribuído:** `youtube-volume.user.js` (userscript único, sem dependências)
 - **Ambiente validado manualmente:** Firefox + Violentmonkey
 - **Idioma:** interface, comentários e documentação em português do Brasil; a descrição do cabeçalho do userscript fica em inglês.
@@ -18,7 +18,8 @@ Controlar o volume dos vídeos do YouTube com a roda do mouse sobre o player, co
 youtube-volume.user.js         Userscript (IIFE, 'use strict')
 tests/run.js                   Testes de regressão (Node ≥ 20, sem dependências)
 package.json                   Scripts check / test / validate
-.github/workflows/validate.yml CI: sintaxe + testes; em main, job de release
+.github/workflows/validate.yml CI: sintaxe + testes; em main, job de release (actions fixadas por SHA)
+.github/dependabot.yml         Atualização mensal das GitHub Actions
 scripts/release-notes.js       Extrai a seção de uma versão do CHANGELOG
 README.md                      Documentação de uso e desenvolvimento
 CHANGELOG.md                   Histórico (Keep a Changelog simplificado)
@@ -45,14 +46,22 @@ LICENSE                        MIT
 
 ## Decisões de projeto
 
-1. **Consumir o evento wheel só com sucesso confirmado.** `preventDefault()` só é chamado depois de `setVolume()` funcionar e `getVolume()` confirmar a mudança. Exceções: deltas parciais de touchpad (para a página não rolar sob o player) e limites em tela cheia.
-2. **Limites de 0%/100%:** fora da tela cheia a página continua rolando; em tela cheia o evento é consumido para não abrir a grade nativa.
+1. **Sobre o player, a roda é do volume.** O evento é consumido quando: o volume mudou e foi confirmado; `setVolume()` foi aceito mas a confirmação falhou (sem persistir); o gesto de touchpad ainda não completou um passo; ou o volume está no limite. Só é devolvido ao navegador quando `setVolume()` falha ou o volume reportado não muda, quando o modo de thumbnails está ativo, ou em rolagens horizontais/com modificadores.
+2. **Limites de 0%/100% (desde a 1.9.1):** o evento é sempre consumido, o volume fica no limite e o indicador aparece, com ou sem tela cheia. Na 1.8.0–1.9.0 a página rolava fora da tela cheia; o comportamento foi trocado a pedido do usuário.
 3. **Volume padrão automático = "opção A".** O valor é aplicado só ao player em memória e nunca grava `yt-player-volume`. Assim, desativar o recurso devolve o usuário à preferência que o YouTube já guardava. A alternativa descartada (B) gravaria o padrão na preferência nativa.
-4. **`yt-player-volume` é tratado como estrutura interna e instável.** Só registros já existentes com envelope `{ data, ... }` reconhecido são atualizados; campos desconhecidos são preservados; registros ausentes não são criados; formatos desconhecidos geram um aviso por armazenamento e não são sobrescritos.
+4. **`yt-player-volume` é tratado como estrutura interna e instável.** Só registros já existentes com envelope `{ data, ... }` e `data` com `volume` numérico 0–100 (e `muted` booleano, se presente) são atualizados; campos desconhecidos são preservados; registros ausentes não são criados; formatos desconhecidos geram um aviso por armazenamento e não são sobrescritos.
 5. **O modo de thumbnails é ativado explicitamente** (botão "Mais vídeos" ou tecla `V`); a mera presença da grade no DOM não muda o comportamento da roda.
 6. **Fechamento antes de alternância** no clique, e detecção por rótulo acessível ou classe com limite de palavra, nunca por `textContent` (que contém títulos de vídeos).
-7. **Isolamento da interface:** Shadow DOM `closed`, estilos com `!important` via `setProperty`, nenhum `innerHTML`. O editor numérico fica fora do shadow para receber dígitos sem acionar atalhos do YouTube. Eventos de teclado do modal param no host.
+7. **Isolamento da interface:** Shadow DOM `closed`, estilos com `!important` via `setProperty`, nenhum `innerHTML`. O editor numérico fica fora do shadow para receber dígitos sem acionar atalhos do YouTube. Eventos de teclado, ponteiro, clique e roda do modal e do editor param no host/editor (`SETTINGS_ISOLATED_POINTER_EVENTS`), e os handlers globais ignoram eventos vindos da interface (`isFromSettingsUi`).
 8. **Distribuição pelo branch `release`.** `@updateURL`/`@downloadURL` apontam para `release`; `main` é desenvolvimento. O branch é atualizado só pelo CI, quando a versão muda, sempre por fast-forward.
+9. **Estados desconhecidos não viram valores confirmados.** `readPlayerMuted()` retorna `true`/`false`/`null`; volume sem confirmação não é persistido; mudo desconhecido preserva o `muted` gravado. Convenção: `boolean` para estado confirmado, `null` para desconhecido, enum (`VOLUME_WRITE_RESULT`) para resultados com mais de duas possibilidades.
+
+## Itens avaliados e não adotados (revisão externa da 1.9.0)
+
+- Parser JavaScript (Acorn) para os testes: introduziria dependência num projeto deliberadamente sem dependências.
+- Testes automatizados com Firefox + Violentmonkey: custo alto; a lista de verificação manual cobre por ora.
+- Otimizar a revalidação do player: `handleWheel` usa `getPlayerFromEvent()`, não `getCurrentPlayer()`; custo desprezível.
+- Restringir o `MutationObserver` a contêineres da grade: arriscado sem testes reais; o observer só fica ativo com a grade aberta.
 
 ## Constantes ajustáveis
 
@@ -63,7 +72,7 @@ LICENSE                        MIT
 | `WHEEL_IDLE_RESET_MS` | 200 | Pausa que descarta o acúmulo |
 | `PERSIST_DEBOUNCE_MS` | 300 | Agrupamento da gravação em `yt-player-volume` |
 | `DEFAULT_VOLUME_MAX_ATTEMPTS` / `_RETRY_MS` | 30 / 250 | ~7,5 s de tentativas por vídeo |
-| `THUMBS_OPEN_TIMEOUT_MS` | 5000 | Desiste do estado OPENING se a grade não aparecer |
+| `THUMBS_OPEN_TIMEOUT_MS` | 5000 | Desiste do estado OPENING se a grade não aparecer (verificação agendada própria) |
 | `THUMBS_EXIT_CHECK_DELAY_MS` | 160 | Atraso da revalidação da grade |
 
 ## Testes
@@ -81,11 +90,11 @@ LICENSE                        MIT
 
 ## Pendências e pontos a verificar manualmente
 
-- [ ] Confirmar que a primeira execução do job `release` criou o branch `release`, a tag `v1.9.0` e o GitHub Release. Se falhar por permissão, liberar "Read and write permissions" para workflows nas configurações do repositório ou ajustar regras de proteção do branch `release`.
+- [ ] Confirmar que o job `release` publicou a `v1.9.1` (branch `release`, tag e GitHub Release). Se falhar por permissão, liberar "Read and write permissions" para workflows nas configurações do repositório ou ajustar regras de proteção do branch `release`.
+- [ ] Testar no Firefox: em 0% e 100% a página não rola com o ponteiro sobre o vídeo e volta a rolar com o ponteiro fora do player.
 - [ ] Calibrar `WHEEL_NOTCH_MIN_PIXELS`/`WHEEL_PIXELS_PER_STEP` no Firefox com mouse e touchpad; o Firefox pode reportar a roda em pixels (≈48 px/clique) ou linhas.
 - [ ] Confirmar que os atalhos do YouTube escutam o teclado na fase de bolha; se usarem captura, o `stopPropagation()` no host do modal não basta.
-- [ ] Confirmar que, em tela cheia, a roda nos limites realmente abriria a grade nativa (motivação do consumo do evento).
-- [ ] Confirmar o formato real de `yt-player-volume` no `sessionStorage` (string ou objeto em `data`).
+- [ ] Confirmar o formato real de `yt-player-volume` no `localStorage` e no `sessionStorage` com amostras do navegador e, se necessário, endurecer `isRecognizedVolumeData()` (item I3 da revisão externa, aplicado parcialmente).
+- [ ] Testar em tela cheia: abrir o modal, rolar e clicar nele sem afetar o vídeo.
 - [ ] Confirmar que a grade continua sendo detectada como fechada sem observar `style` (o `MutationObserver` deixou de acompanhar esse atributo).
-- [ ] Fixar as actions do workflow pelo SHA completo do commit (não foi possível consultar os SHAs na revisão da 1.9.0).
 - [ ] Datas das versões anteriores à 1.9.0 podem ser recuperadas do histórico do Git, se desejado.

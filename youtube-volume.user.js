@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.9.0
+// @version      1.9.1
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -25,7 +25,7 @@
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
 	// === CONFIGURAÇÕES PADRÃO E CONSTANTES ===
-	const SCRIPT_VERSION = '1.9.0';
+	const SCRIPT_VERSION = '1.9.1';
 	// Fonte única para valores padrão, limites, incrementos e unidades das configurações.
 	const SETTING_SPECS = Object.freeze({
 		volumeStep: Object.freeze({ defaultValue: 5, min: 1, max: 50, step: 1, unit: '%' }),
@@ -50,6 +50,10 @@
 	const SETTINGS_EDITOR_ATTRIBUTE = 'data-vm-youtube-volume-editor';
 	const SETTINGS_UI_SELECTOR = `#${SETTINGS_ID}, [${SETTINGS_EDITOR_ATTRIBUTE}]`;
 	const SETTINGS_CLOSE_EVENT = 'vm-youtube-volume-close-settings';
+	const SETTINGS_ISOLATED_POINTER_EVENTS = Object.freeze([
+		'click', 'dblclick', 'auxclick', 'contextmenu', 'mousedown', 'mouseup',
+		'pointerdown', 'pointerup', 'touchstart', 'touchend', 'wheel'
+	]);
 
 	// Player e preferências internas do YouTube.
 	const PLAYER_SELECTOR = '.html5-video-player';
@@ -107,6 +111,7 @@
 	let fullscreenThumbsActivatedAt = 0;
 	let fullscreenThumbsSyncTimer = null;
 	let fullscreenThumbsSyncFrame = null;
+	let fullscreenThumbsOpeningTimer = null;
 	let activeInlineEditor = null;
 
 	// === ARMAZENAMENTO DAS CONFIGURAÇÕES ===
@@ -335,14 +340,32 @@
 		return Boolean(fullscreenThumbsActivatedAt) && now - fullscreenThumbsActivatedAt > THUMBS_OPEN_TIMEOUT_MS;
 	}
 
+	function cancelThumbsOpeningTimeout() {
+		if (fullscreenThumbsOpeningTimer !== null) {
+			clearTimeout(fullscreenThumbsOpeningTimer);
+			fullscreenThumbsOpeningTimer = null;
+		}
+	}
+
+	// Garante o encerramento do estado OPENING mesmo sem novos eventos de scroll/mutação.
+	function scheduleThumbsOpeningTimeout() {
+		cancelThumbsOpeningTimeout();
+		fullscreenThumbsOpeningTimer = setTimeout(() => {
+			fullscreenThumbsOpeningTimer = null;
+			if (fullscreenThumbsState === THUMBS_STATE.OPENING) syncFullscreenThumbsState();
+		}, THUMBS_OPEN_TIMEOUT_MS + THUMBS_EXIT_CHECK_DELAY_MS);
+	}
+
 	function markFullscreenThumbsActive() {
 		fullscreenThumbsState = THUMBS_STATE.ACTIVE;
 		fullscreenThumbsActivatedAt = 0;
+		cancelThumbsOpeningTimeout();
 	}
 
 	function resetFullscreenThumbsMode() {
 		fullscreenThumbsState = THUMBS_STATE.VOLUME;
 		fullscreenThumbsActivatedAt = 0;
+		cancelThumbsOpeningTimeout();
 		if (fullscreenThumbsSyncTimer !== null) {
 			clearTimeout(fullscreenThumbsSyncTimer);
 			fullscreenThumbsSyncTimer = null;
@@ -461,6 +484,7 @@
 		if (!isPlayerFullscreen(player)) return;
 		fullscreenThumbsState = THUMBS_STATE.OPENING;
 		fullscreenThumbsActivatedAt = Date.now();
+		scheduleThumbsOpeningTimeout();
 		observeFullscreenThumbs(player);
 		withFullscreenPlayerNextFrame(currentPlayer => {
 			if (fullscreenThumbsState === THUMBS_STATE.VOLUME) return;
@@ -487,7 +511,7 @@
 	// da grade nunca é tratado como "mostrar mais vídeos".
 	function handleDocumentClick(event) {
 		const target = getEventTargetElement(event);
-		if (!(target instanceof Element)) return;
+		if (!(target instanceof Element) || isFromSettingsUi(event)) return;
 		const player = getPlayerFromEvent(event) || getCurrentPlayer(true);
 		if (!isPlayerFullscreen(player)) return;
 
@@ -593,6 +617,10 @@
 		for (const [property, value] of Object.entries(styles)) {
 			element.style.setProperty(property, String(value), 'important');
 		}
+	}
+
+	function stopEventPropagation(event) {
+		event.stopPropagation();
 	}
 
 	function focusElement(element) {
@@ -889,6 +917,7 @@
 		});
 
 		editor.append(input, unitEl);
+		for (const type of SETTINGS_ISOLATED_POINTER_EVENTS) editor.addEventListener(type, stopEventPropagation);
 		valueEl.style.visibility = 'hidden';
 		mountRoot.appendChild(editor);
 
@@ -1252,6 +1281,11 @@
 			for (const type of ['keydown', 'keyup', 'keypress']) {
 				host.addEventListener(type, onHostKeyEvent);
 			}
+			// Em tela cheia o modal fica dentro do player: cliques, ponteiro e roda
+			// não devem chegar aos handlers do YouTube (pausar, mostrar controles etc.).
+			for (const type of SETTINGS_ISOLATED_POINTER_EVENTS) {
+				host.addEventListener(type, stopEventPropagation);
+			}
 			// Continua necessário para Esc/Tab com o foco no editor numérico (fora do host).
 			document.addEventListener('keydown', onKeyDown);
 			document.addEventListener(SETTINGS_CLOSE_EVENT, closeSettings);
@@ -1290,11 +1324,15 @@
 		if (volumeControl || volumeShortcut) markManualVolumeInteraction();
 	}
 
+	// Retorna true/false quando o player informa o estado e null quando ele é desconhecido
+	// (método ausente, exceção ou valor não booleano). Desconhecido nunca vira "não mudo".
 	function readPlayerMuted(player) {
 		try {
-			return typeof player.isMuted === 'function' ? Boolean(player.isMuted()) : false;
+			if (typeof player.isMuted !== 'function') return null;
+			const muted = player.isMuted();
+			return typeof muted === 'boolean' ? muted : null;
 		} catch {
-			return false;
+			return null;
 		}
 	}
 
@@ -1449,6 +1487,14 @@
 		return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 	}
 
+	// Estrutura mínima esperada dentro de data: volume numérico entre 0 e 100 e,
+	// se presente, muted booleano. Qualquer outra coisa é tratada como formato desconhecido.
+	function isRecognizedVolumeData(data) {
+		if (!isPlainRecord(data)) return false;
+		if (typeof data.volume !== 'number' || !Number.isFinite(data.volume) || data.volume < 0 || data.volume > 100) return false;
+		return data.muted === undefined || typeof data.muted === 'boolean';
+	}
+
 	function writeYouTubeVolumePreference(storage, volume, muted, storageType) {
 		const raw = storage.getItem(YOUTUBE_VOLUME_STORAGE_KEY);
 		if (raw === null) return VOLUME_WRITE_RESULT.ABSENT;
@@ -1474,10 +1520,12 @@
 		} else {
 			previousData = envelope.data;
 		}
-		if (!isPlainRecord(previousData)) return VOLUME_WRITE_RESULT.UNRECOGNIZED;
+		if (!isRecognizedVolumeData(previousData)) return VOLUME_WRITE_RESULT.UNRECOGNIZED;
 
 		const now = Date.now();
-		const updatedData = { ...previousData, volume, muted: Boolean(muted) };
+		// Com mudo desconhecido (null), o valor já gravado é preservado.
+		const updatedData = { ...previousData, volume };
+		if (typeof muted === 'boolean') updatedData.muted = muted;
 		envelope.data = dataAsString ? JSON.stringify(updatedData) : updatedData;
 		envelope.creation = now;
 		if (storageType === 'local') envelope.expiration = now + YOUTUBE_VOLUME_STORAGE_TTL_MS;
@@ -1496,12 +1544,13 @@
 		const numericVolume = Number(volume);
 		if (!Number.isFinite(numericVolume)) return false;
 		const safeVolume = Math.max(0, Math.min(100, Math.round(numericVolume)));
+		const safeMuted = typeof muted === 'boolean' ? muted : null;
 		let saved = false;
 
 		for (const storageType of ['local', 'session']) {
 			try {
 				const storage = storageType === 'local' ? window.localStorage : window.sessionStorage;
-				const result = writeYouTubeVolumePreference(storage, safeVolume, muted, storageType);
+				const result = writeYouTubeVolumePreference(storage, safeVolume, safeMuted, storageType);
 				if (result === VOLUME_WRITE_RESULT.WRITTEN) {
 					saved = true;
 					warnedVolumeStorageTypes.delete(storageType);
@@ -1570,6 +1619,8 @@
 		if (event.deltaY === 0) return;
 		if (event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
 		if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+		// Rolagem sobre o modal de configurações (montado dentro do player em tela cheia).
+		if (isFromSettingsUi(event)) return;
 		const videoId = getVideoId();
 		if (!videoId) return;
 
@@ -1589,17 +1640,14 @@
 		}
 		if (!Number.isFinite(currentVolume)) return;
 
-		// Nos limites de 0% e 100%, fora da tela cheia, o evento não é consumido e a página
-		// continua rolando. Em tela cheia o evento é consumido, porque a rolagem nativa
-		// abriria a grade de "Mais vídeos".
+		// Nos limites de 0% e 100% o evento também é consumido: com o ponteiro sobre o player,
+		// a roda nunca rola a página nem abre a grade nativa; o indicador confirma o limite.
 		const direction = event.deltaY < 0 ? 1 : -1;
 		const atLimit = direction > 0 ? currentVolume >= 100 : currentVolume <= 0;
 		if (atLimit) {
 			resetWheelAccumulator();
-			if (isPlayerFullscreen(player)) {
-				consumeWheelEvent(event);
-				safeShowOverlay(player, currentVolume, readPlayerMuted(player));
-			}
+			consumeWheelEvent(event);
+			safeShowOverlay(player, currentVolume, readPlayerMuted(player) === true);
 			return;
 		}
 
@@ -1618,14 +1666,24 @@
 			return;
 		}
 
-		let actualVolume = newVolume;
+		// null = não foi possível confirmar o volume efetivamente aplicado.
+		let confirmedVolume = null;
 		try {
 			const reportedVolume = player.getVolume();
-			if (Number.isFinite(reportedVolume)) actualVolume = reportedVolume;
+			if (Number.isFinite(reportedVolume)) confirmedVolume = reportedVolume;
 		} catch (error) {
-			console.warn(`${LOG_PREFIX} Não foi possível confirmar o volume aplicado; usando o valor solicitado:`, error);
+			console.warn(`${LOG_PREFIX} Não foi possível confirmar o volume aplicado:`, error);
 		}
-		if (Math.abs(actualVolume - currentVolume) < VOLUME_CHANGE_EPSILON) {
+
+		if (confirmedVolume === null) {
+			// setVolume() foi aceito, então o volume provavelmente mudou: o evento é consumido
+			// para a página não rolar, mas nada é persistido sem confirmação.
+			consumeWheelEvent(event);
+			markManualVolumeInteraction(videoId);
+			safeShowOverlay(player, newVolume, readPlayerMuted(player) === true);
+			return;
+		}
+		if (Math.abs(confirmedVolume - currentVolume) < VOLUME_CHANGE_EPSILON) {
 			console.warn(`${LOG_PREFIX} O player não confirmou a alteração solicitada; o evento wheel não será consumido.`);
 			return;
 		}
@@ -1635,7 +1693,7 @@
 		markManualVolumeInteraction(videoId);
 
 		let isMuted = readPlayerMuted(player);
-		if (actualVolume > 0 && isMuted && typeof player.unMute === 'function') {
+		if (confirmedVolume > 0 && isMuted === true && typeof player.unMute === 'function') {
 			try {
 				player.unMute();
 				isMuted = false;
@@ -1644,8 +1702,8 @@
 			}
 		}
 
-		schedulePersistYouTubeVolumePreference(actualVolume, isMuted);
-		safeShowOverlay(player, actualVolume, isMuted);
+		schedulePersistYouTubeVolumePreference(confirmedVolume, isMuted);
+		safeShowOverlay(player, confirmedVolume, isMuted === true);
 	}
 
 	// === VOLUME PADRÃO AUTOMÁTICO ===
