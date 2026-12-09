@@ -1,8 +1,10 @@
 {
   "name": "youtube-volume-control-on-scroll",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "private": true,
   "description": "Validações locais do userscript YouTube Volume Control on Scroll",
+  "license": "MIT",
+  "author": "AlexLucs",
   "scripts": {
     "check": "node --check youtube-volume.user.js",
     "test": "node tests/run.js",

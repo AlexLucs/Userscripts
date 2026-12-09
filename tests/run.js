@@ -1,31 +1,84 @@
 'use strict';
 
+// Suíte de regressão do userscript, sem dependências externas.
+// As funções reais são extraídas do código-fonte por nome e executadas em sandboxes
+// do node:vm com dependências simuladas; assim os testes verificam comportamento
+// em vez de trechos literais do código.
+
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const sourcePath = path.join(__dirname, '..', 'youtube-volume.user.js');
-const source = fs.readFileSync(sourcePath, 'utf8');
-const packageInfo = require(path.join(__dirname, '..', 'package.json'));
+const ROOT = path.join(__dirname, '..');
+const source = fs.readFileSync(path.join(ROOT, 'youtube-volume.user.js'), 'utf8');
+const packageInfo = require(path.join(ROOT, 'package.json'));
+const changelog = fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8');
+
 let passed = 0;
+const failures = [];
 
 function test(name, callback) {
-  callback();
-  passed++;
-  process.stdout.write(`✓ ${name}\n`);
+  try {
+    callback();
+    passed++;
+    process.stdout.write(`✓ ${name}\n`);
+  } catch (error) {
+    failures.push({ name, error });
+    process.stdout.write(`✗ ${name}\n`);
+  }
 }
 
-function extract(startMarker, endMarker) {
-  const start = source.indexOf(startMarker);
-  const end = source.indexOf(endMarker, start);
-  assert.ok(start >= 0 && end > start, `Não foi possível extrair: ${startMarker}`);
-  return source.slice(start, end);
+// --- Extração do código real -------------------------------------------------
+
+// Avança de `start` até o delimitador de fechamento correspondente, ignorando
+// strings, template literals simples e comentários.
+function findBalancedEnd(code, start, open, close) {
+  let depth = 0;
+  for (let i = start; i < code.length; i++) {
+    const char = code[i];
+    const next = code[i + 1];
+    if (char === '/' && next === '/') { i = code.indexOf('\n', i); if (i < 0) break; continue; }
+    if (char === '/' && next === '*') { i = code.indexOf('*/', i) + 1; continue; }
+    if (char === '\'' || char === '"') {
+      for (i++; i < code.length && code[i] !== char; i++) if (code[i] === '\\') i++;
+      continue;
+    }
+    if (char === open) depth++;
+    else if (char === close) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  throw new Error(`Delimitador sem fechamento a partir da posição ${start}`);
 }
 
-function runFunctions(code, expose, context = {}) {
-  const sandbox = { ...context };
-  vm.runInNewContext(`${code}\n${expose}`, sandbox, { timeout: 1000 });
+function extractFunction(name) {
+  const start = source.indexOf(`function ${name}(`);
+  assert.ok(start >= 0, `Função não encontrada: ${name}`);
+  const bodyStart = source.indexOf('{', source.indexOf(')', start));
+  return source.slice(start, findBalancedEnd(source, bodyStart, '{', '}') + 1);
+}
+
+function extractConst(name) {
+  const match = new RegExp(`\\bconst ${name} = `).exec(source);
+  assert.ok(match, `Constante não encontrada: ${name}`);
+  const end = source.indexOf(';\n', match.index);
+  return source.slice(match.index, end + 1);
+}
+
+// Monta um sandbox com as funções/constantes pedidas e devolve o contexto.
+// Variáveis `let` do userscript são declaradas como `var` para ficarem acessíveis.
+function load({ functions = [], consts = [], vars = {}, globals = {} }) {
+  const declarations = Object.keys(vars).map(name => `var ${name} = __vars.${name};`).join('\n');
+  const code = [
+    declarations,
+    ...consts.map(extractConst).map(text => text.replace(/^const /, 'var ')),
+    ...functions.map(extractFunction),
+    'this.__get = name => eval(name);'
+  ].join('\n');
+  const sandbox = { __vars: vars, console: { warn() {}, error() {} }, ...globals };
+  vm.runInNewContext(`${code}\n${functions.map(fn => `this.${fn} = ${fn};`).join(' ')}`, sandbox, { timeout: 1000 });
   return sandbox;
 }
 
@@ -38,34 +91,92 @@ function createStorage(initial = {}) {
   };
 }
 
+// --- DOM simulado mínimo -----------------------------------------------------
+// Suporta seletores simples separados por vírgula: tag, #id, .classe,
+// [attr], [attr="v"] e [attr*="v"], combinados no mesmo seletor composto.
+
+class FakeElement {
+  constructor(tag = 'div', { classes = [], attrs = {}, text = '', parent = null } = {}) {
+    this.tagName = tag.toUpperCase();
+    this.classes = new Set(classes);
+    this.attrs = { ...attrs };
+    this.textContent = text;
+    this.parentElement = parent;
+    this.isConnected = true;
+    this.classList = { contains: name => this.classes.has(name) };
+  }
+  get className() { return [...this.classes].join(' '); }
+  get id() { return this.attrs.id || ''; }
+  getAttribute(name) {
+    if (name === 'class') return this.className;
+    return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+  }
+  matches(selectorList) {
+    return selectorList.split(',').map(s => s.trim()).some(selector => this.matchesCompound(selector));
+  }
+  matchesCompound(selector) {
+    const parts = selector.match(/^[a-z]+|#[\w-]+|\.[\w-]+|\[[^\]]+\]/gi) || [];
+    if (parts.join('') !== selector) return false;
+    return parts.every(part => {
+      if (part[0] === '#') return this.id === part.slice(1);
+      if (part[0] === '.') return this.classes.has(part.slice(1));
+      if (part[0] === '[') {
+        const [, attr, op, value] = part.match(/^\[([\w-]+)(?:(\*?=)"([^"]*)")?\]$/);
+        const actual = this.getAttribute(attr);
+        if (!op) return actual !== null;
+        if (actual === null) return false;
+        return op === '=' ? actual === value : actual.includes(value);
+      }
+      return this.tagName === part.toUpperCase();
+    });
+  }
+  closest(selectorList) {
+    for (let node = this; node; node = node.parentElement) {
+      if (node.matches(selectorList)) return node;
+    }
+    return null;
+  }
+}
+
+// --- Metadados e versões -----------------------------------------------------
+
 const headerVersion = source.match(/^\/\/ @version\s+(.+)$/m)?.[1]?.trim();
 const runtimeVersion = source.match(/const SCRIPT_VERSION = '([^']+)'/)?.[1];
+const changelogVersion = changelog.match(/^## \[?(\d+\.\d+\.\d+)/m)?.[1];
 
-// Versão, metadados e arquitetura geral.
-test('versões do cabeçalho e da interface são idênticas', () => {
-  assert.equal(headerVersion, '1.8.0');
+test('versões do cabeçalho, interface, package.json e CHANGELOG são idênticas', () => {
+  assert.ok(headerVersion);
   assert.equal(runtimeVersion, headerVersion);
   assert.equal(packageInfo.version, headerVersion);
+  assert.equal(changelogVersion, headerVersion);
 });
 
-test('metadados mantêm execução sem frames e permissões mínimas', () => {
+test('metadados mantêm execução sem frames, somente https e permissões mínimas', () => {
   assert.match(source, /^\/\/ @noframes$/m);
-  assert.match(source, /^\/\/ @grant\s+GM_getValue$/m);
-  assert.match(source, /^\/\/ @grant\s+GM_setValue$/m);
-  assert.match(source, /^\/\/ @grant\s+GM_registerMenuCommand$/m);
+  assert.match(source, /^\/\/ @match\s+https:\/\/www\.youtube\.com\/\*$/m);
+  assert.doesNotMatch(source, /^\/\/ @match\s+\*:\/\//m);
+  for (const grant of ['GM_getValue', 'GM_setValue', 'GM_registerMenuCommand']) {
+    assert.match(source, new RegExp(`^// @grant\\s+${grant}$`, 'm'));
+  }
   assert.doesNotMatch(source, /^\/\/ @grant\s+unsafeWindow$/m);
 });
 
-// Executa a normalização real extraída do userscript.
-const settingsSpecsCode = extract('\tconst SETTING_SPECS =', '\n\tconst THUMBS_STATE =');
-const settingsFunctionsCode = extract('\tfunction normalizeSettingValue(key, value) {', '\n\tfunction loadSettings() {');
-const settingsContext = runFunctions(
-  `${settingsSpecsCode}\n${settingsFunctionsCode}`,
-  'this.normalizeSettingValue = normalizeSettingValue; this.normalizeSettings = normalizeSettings; this.DEFAULT_SETTINGS = DEFAULT_SETTINGS;'
-);
+test('atualizações automáticas apontam para o branch release', () => {
+  const update = source.match(/^\/\/ @updateURL\s+(\S+)$/m)?.[1];
+  const download = source.match(/^\/\/ @downloadURL\s+(\S+)$/m)?.[1];
+  assert.equal(update, 'https://raw.githubusercontent.com/AlexLucs/Userscripts/release/youtube-volume.user.js');
+  assert.equal(download, update);
+});
 
-test('normalização numérica respeita limites e incrementos reais', () => {
-  const normalize = settingsContext.normalizeSettingValue;
+// --- Configurações -----------------------------------------------------------
+
+const settingsCtx = load({
+  consts: ['SETTING_SPECS', 'DEFAULT_SETTINGS'],
+  functions: ['normalizeSettingValue', 'normalizeSettings']
+});
+
+test('normalização numérica respeita limites e incrementos', () => {
+  const normalize = settingsCtx.normalizeSettingValue;
   assert.equal(normalize('volumeStep', 0), 1);
   assert.equal(normalize('volumeStep', 51), 50);
   assert.equal(normalize('defaultVolume', 37), 37);
@@ -75,12 +186,12 @@ test('normalização numérica respeita limites e incrementos reais', () => {
   assert.equal(normalize('overlayDuration', 2950), 3000);
   assert.equal(normalize('overlayFontSize', 120), 96);
   assert.equal(normalize('overlayFontSize', 10), 14);
+  assert.equal(normalize('volumeStep', 'abc'), 5);
 });
 
 test('normalização booleana rejeita valores ambíguos e reconhece strings explícitas', () => {
-  const normalize = settingsContext.normalizeSettingValue;
+  const normalize = settingsCtx.normalizeSettingValue;
   assert.equal(normalize('enableDefaultVolume', true), true);
-  assert.equal(normalize('enableDefaultVolume', false), false);
   assert.equal(normalize('enableDefaultVolume', 'true'), true);
   assert.equal(normalize('enableDefaultVolume', 'false'), false);
   assert.equal(normalize('enableDefaultVolume', '0'), false);
@@ -90,296 +201,346 @@ test('normalização booleana rejeita valores ambíguos e reconhece strings expl
 });
 
 test('normalização completa preenche campos ausentes e ignora estruturas inválidas', () => {
-  const normalize = settingsContext.normalizeSettings;
-  const value = normalize({ volumeStep: 8, overlayDuration: 1251, enableDefaultVolume: 'true' });
+  const value = settingsCtx.normalizeSettings({ volumeStep: 8, overlayDuration: 1251, enableDefaultVolume: 'true' });
   assert.equal(value.volumeStep, 8);
   assert.equal(value.overlayDuration, 1250);
   assert.equal(value.enableDefaultVolume, true);
   assert.equal(value.defaultVolume, 20);
   assert.equal(value.overlayFontSize, 36);
-  assert.deepEqual({ ...normalize(['invalid']) }, { ...settingsContext.DEFAULT_SETTINGS });
+  assert.deepEqual({ ...settingsCtx.normalizeSettings(['invalid']) }, { ...settingsCtx.__get('DEFAULT_SETTINGS') });
 });
 
-// Executa as funções reais que manipulam yt-player-volume.
-const persistenceCode = extract('\tfunction isPlainRecord(value) {', '\n\t// === MOUSE WHEEL CONTROL ===');
-const knownLocal = createStorage({
-  'yt-player-volume': JSON.stringify({
-    data: JSON.stringify({ volume: 28, muted: false, keepData: 'local' }),
-    creation: 100,
-    expiration: 200,
-    keepEnvelope: 'local-meta'
-  })
-});
-const knownSession = createStorage({
-  'yt-player-volume': JSON.stringify({
-    data: { volume: 28, muted: false, keepData: 'session' },
-    creation: 100,
-    keepEnvelope: 'session-meta'
-  })
-});
-const persistenceContext = runFunctions(
-  persistenceCode,
-  'this.persistYouTubeVolumePreference = persistYouTubeVolumePreference; this.writeYouTubeVolumePreference = writeYouTubeVolumePreference;',
-  {
-    YOUTUBE_VOLUME_STORAGE_KEY: 'yt-player-volume',
-    YOUTUBE_VOLUME_STORAGE_TTL_MS: 30 * 24 * 60 * 60 * 1000,
-    warnedVolumeStorageTypes: new Set(),
-    window: { localStorage: knownLocal, sessionStorage: knownSession },
-    console: { warn() {} }
-  }
-);
+// --- Persistência de yt-player-volume ----------------------------------------
 
-test('persistência real atualiza volume e mudo preservando metadados', () => {
-  assert.equal(persistenceContext.persistYouTubeVolumePreference(43, false), true);
-  const localEnvelope = JSON.parse(knownLocal.raw('yt-player-volume'));
+function makePersistenceContext(local, session, extra = {}) {
+  const warnings = [];
+  const ctx = load({
+    consts: ['LOG_PREFIX', 'YOUTUBE_VOLUME_STORAGE_KEY', 'YOUTUBE_VOLUME_STORAGE_TTL_MS', 'VOLUME_WRITE_RESULT', 'PERSIST_DEBOUNCE_MS'],
+    vars: { warnedVolumeStorageTypes: new Set(), pendingVolumePreference: null, persistVolumeTimer: null },
+    functions: ['isPlainRecord', 'writeYouTubeVolumePreference', 'warnVolumeStorageOnce', 'persistYouTubeVolumePreference',
+      'schedulePersistYouTubeVolumePreference', 'flushPendingVolumePreference'],
+    globals: {
+      window: { localStorage: local, sessionStorage: session },
+      console: { warn(...args) { warnings.push(args); }, error() {} },
+      ...extra
+    }
+  });
+  ctx.warnings = warnings;
+  return ctx;
+}
+
+const knownEnvelopes = () => ({
+  local: createStorage({
+    'yt-player-volume': JSON.stringify({
+      data: JSON.stringify({ volume: 28, muted: false, keepData: 'local' }),
+      creation: 100, expiration: 200, keepEnvelope: 'local-meta'
+    })
+  }),
+  session: createStorage({
+    'yt-player-volume': JSON.stringify({
+      data: { volume: 28, muted: false, keepData: 'session' },
+      creation: 100, keepEnvelope: 'session-meta'
+    })
+  })
+});
+
+test('persistência atualiza volume e mudo preservando metadados e formato', () => {
+  const { local, session } = knownEnvelopes();
+  const ctx = makePersistenceContext(local, session);
+  assert.equal(ctx.persistYouTubeVolumePreference(43.4, true), true);
+  const localEnvelope = JSON.parse(local.raw('yt-player-volume'));
   const localData = JSON.parse(localEnvelope.data);
-  assert.equal(localData.volume, 43);
-  assert.equal(localData.muted, false);
-  assert.equal(localData.keepData, 'local');
+  assert.deepEqual([localData.volume, localData.muted, localData.keepData], [43, true, 'local']);
   assert.equal(localEnvelope.keepEnvelope, 'local-meta');
   assert.ok(localEnvelope.expiration > localEnvelope.creation);
 
-  const sessionEnvelope = JSON.parse(knownSession.raw('yt-player-volume'));
-  assert.equal(sessionEnvelope.data.volume, 43);
-  assert.equal(sessionEnvelope.data.muted, false);
-  assert.equal(sessionEnvelope.data.keepData, 'session');
-  assert.equal(sessionEnvelope.keepEnvelope, 'session-meta');
+  const sessionEnvelope = JSON.parse(session.raw('yt-player-volume'));
+  assert.equal(typeof sessionEnvelope.data, 'object');
+  assert.deepEqual([sessionEnvelope.data.volume, sessionEnvelope.data.keepData], [43, 'session']);
+  assert.equal(sessionEnvelope.expiration, undefined);
 });
 
 test('persistência rejeita valores não finitos', () => {
-  assert.equal(persistenceContext.persistYouTubeVolumePreference(Infinity, false), false);
-  assert.equal(persistenceContext.persistYouTubeVolumePreference(NaN, false), false);
+  const { local, session } = knownEnvelopes();
+  const ctx = makePersistenceContext(local, session);
+  assert.equal(ctx.persistYouTubeVolumePreference(Infinity, false), false);
+  assert.equal(ctx.persistYouTubeVolumePreference(NaN, false), false);
 });
 
-test('armazenamentos vazios recebem um envelope compatível com cada tipo', () => {
+test('registro ausente não é criado nem gera aviso', () => {
   const local = createStorage();
   const session = createStorage();
-  const ctx = runFunctions(
-    persistenceCode,
-    'this.persistYouTubeVolumePreference = persistYouTubeVolumePreference;',
-    {
-      YOUTUBE_VOLUME_STORAGE_KEY: 'yt-player-volume',
-      YOUTUBE_VOLUME_STORAGE_TTL_MS: 30 * 24 * 60 * 60 * 1000,
-      warnedVolumeStorageTypes: new Set(),
-      window: { localStorage: local, sessionStorage: session },
-      console: { warn() {} }
-    }
-  );
-  assert.equal(ctx.persistYouTubeVolumePreference(25, true), true);
-  assert.equal(typeof JSON.parse(local.raw('yt-player-volume')).data, 'string');
-  assert.equal(typeof JSON.parse(session.raw('yt-player-volume')).data, 'object');
+  const ctx = makePersistenceContext(local, session);
+  assert.equal(ctx.persistYouTubeVolumePreference(25, true), false);
+  assert.equal(local.raw('yt-player-volume'), null);
+  assert.equal(session.raw('yt-player-volume'), null);
+  assert.equal(ctx.warnings.length, 0);
 });
 
-test('formato desconhecido ou corrompido não é sobrescrito', () => {
+test('formato desconhecido ou corrompido não é sobrescrito e avisa uma única vez', () => {
   const unknownLocalValue = JSON.stringify({ volume: 31, customFormat: true });
   const corruptSessionValue = '{invalid json';
   const local = createStorage({ 'yt-player-volume': unknownLocalValue });
   const session = createStorage({ 'yt-player-volume': corruptSessionValue });
-  const ctx = runFunctions(
-    persistenceCode,
-    'this.persistYouTubeVolumePreference = persistYouTubeVolumePreference;',
-    {
-      YOUTUBE_VOLUME_STORAGE_KEY: 'yt-player-volume',
-      YOUTUBE_VOLUME_STORAGE_TTL_MS: 30 * 24 * 60 * 60 * 1000,
-      warnedVolumeStorageTypes: new Set(),
-      window: { localStorage: local, sessionStorage: session },
-      console: { warn() {} }
-    }
-  );
+  const ctx = makePersistenceContext(local, session);
   assert.equal(ctx.persistYouTubeVolumePreference(55, false), false);
+  assert.equal(ctx.persistYouTubeVolumePreference(56, false), false);
   assert.equal(local.raw('yt-player-volume'), unknownLocalValue);
   assert.equal(session.raw('yt-player-volume'), corruptSessionValue);
+  assert.equal(ctx.warnings.length, 2);
 });
 
 test('falha em um armazenamento não impede atualização do outro', () => {
+  const { session } = knownEnvelopes();
   const local = createStorage({ 'yt-player-volume': JSON.stringify({ unsupported: true }) });
-  const session = createStorage();
-  const ctx = runFunctions(
-    persistenceCode,
-    'this.persistYouTubeVolumePreference = persistYouTubeVolumePreference;',
-    {
-      YOUTUBE_VOLUME_STORAGE_KEY: 'yt-player-volume',
-      YOUTUBE_VOLUME_STORAGE_TTL_MS: 30 * 24 * 60 * 60 * 1000,
-      warnedVolumeStorageTypes: new Set(),
-      window: { localStorage: local, sessionStorage: session },
-      console: { warn() {} }
-    }
-  );
+  const ctx = makePersistenceContext(local, session);
   assert.equal(ctx.persistYouTubeVolumePreference(61, false), true);
   assert.deepEqual(JSON.parse(local.raw('yt-player-volume')), { unsupported: true });
   assert.equal(JSON.parse(session.raw('yt-player-volume')).data.volume, 61);
 });
 
-// Testa handleWheel real com um player/evento simulados.
-const wheelCode = extract('\tfunction handleWheel(event) {', '\n\t// === DEFAULT VIDEO VOLUME ===');
-function runWheel({ volume = 25, muted = false, deltaY = -100, setVolumeError = false, setVolumeNoop = false, thumbs = false } = {}) {
-  const state = { volume, muted, prevented: false, stopped: false, persisted: null, overlay: null, warnings: [] };
+test('exceção do storage é tratada sem interromper o outro armazenamento', () => {
+  const { session } = knownEnvelopes();
+  const throwing = { getItem() { throw new Error('SecurityError'); } };
+  const ctx = makePersistenceContext(throwing, session);
+  assert.equal(ctx.persistYouTubeVolumePreference(70, false), true);
+  assert.equal(ctx.warnings.length, 1);
+});
+
+test('gravação agrupa rajadas e persiste apenas o último valor', () => {
+  const { local, session } = knownEnvelopes();
+  const timers = [];
+  const ctx = makePersistenceContext(local, session, {
+    setTimeout(callback) { timers.push(callback); return timers.length; },
+    clearTimeout() {}
+  });
+  ctx.schedulePersistYouTubeVolumePreference(30, false);
+  ctx.schedulePersistYouTubeVolumePreference(35, false);
+  ctx.schedulePersistYouTubeVolumePreference(40, false);
+  assert.equal(JSON.parse(JSON.parse(local.raw('yt-player-volume')).data).volume, 28, 'nada gravado antes do debounce');
+  timers.at(-1)();
+  assert.equal(JSON.parse(JSON.parse(local.raw('yt-player-volume')).data).volume, 40);
+  assert.equal(ctx.flushPendingVolumePreference(), false, 'flush sem pendências não grava');
+});
+
+test('flush imediato grava a preferência pendente', () => {
+  const { local, session } = knownEnvelopes();
+  const ctx = makePersistenceContext(local, session, { setTimeout() { return 1; }, clearTimeout() {} });
+  ctx.schedulePersistYouTubeVolumePreference(12, true);
+  assert.equal(ctx.flushPendingVolumePreference(), true);
+  assert.equal(JSON.parse(session.raw('yt-player-volume')).data.volume, 12);
+});
+
+// --- Acumulador da roda --------------------------------------------------------
+
+function makeWheelStepContext() {
+  return load({
+    consts: ['WHEEL_NOTCH_MIN_PIXELS', 'WHEEL_PIXELS_PER_STEP', 'WHEEL_IDLE_RESET_MS'],
+    vars: { wheelAccumulatedPixels: 0, wheelLastEventAt: 0 },
+    functions: ['resetWheelAccumulator', 'consumeWheelStep']
+  });
+}
+
+test('roda convencional gera um passo por evento (linhas ou pixels grandes)', () => {
+  const ctx = makeWheelStepContext();
+  assert.equal(ctx.consumeWheelStep({ deltaY: -3, deltaMode: 1 }, 1000), 1);
+  assert.equal(ctx.consumeWheelStep({ deltaY: 3, deltaMode: 1 }, 1010), -1);
+  assert.equal(ctx.consumeWheelStep({ deltaY: -100, deltaMode: 0 }, 1020), 1);
+  assert.equal(ctx.consumeWheelStep({ deltaY: 48, deltaMode: 0 }, 1030), -1);
+});
+
+test('touchpad acumula deltas pequenos até completar um passo', () => {
+  const ctx = makeWheelStepContext();
+  const steps = [];
+  for (let i = 0; i < 12; i++) steps.push(ctx.consumeWheelStep({ deltaY: -10, deltaMode: 0 }, 1000 + i * 10));
+  assert.deepEqual(steps, [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1]);
+});
+
+test('mudança de direção e pausa longa reiniciam o acúmulo', () => {
+  const ctx = makeWheelStepContext();
+  for (let i = 0; i < 5; i++) ctx.consumeWheelStep({ deltaY: -10, deltaMode: 0 }, 1000 + i);
+  assert.equal(ctx.consumeWheelStep({ deltaY: 10, deltaMode: 0 }, 1010), 0);
+  assert.equal(ctx.__get('wheelAccumulatedPixels'), -10);
+  for (let i = 0; i < 5; i++) ctx.consumeWheelStep({ deltaY: -10, deltaMode: 0 }, 2000 + i);
+  assert.equal(ctx.consumeWheelStep({ deltaY: -10, deltaMode: 0 }, 5000), 0, 'pausa descarta o acumulado');
+});
+
+// --- handleWheel ---------------------------------------------------------------
+
+function runWheel({
+  volume = 25, muted = false, deltaY = -100, deltaMode = 0, setVolumeError = false,
+  setVolumeNoop = false, thumbs = false, fullscreen = false, events = 1
+} = {}) {
+  const state = {
+    volume, muted, prevented: 0, stopped: 0, scheduled: null, overlay: null, warnings: [], manual: 0
+  };
   const player = {
     getVolume() { return state.volume; },
-    setVolume(value) { if (setVolumeError) throw new Error('simulated setVolume failure'); if (!setVolumeNoop) state.volume = value; },
+    setVolume(value) {
+      if (setVolumeError) throw new Error('falha simulada');
+      if (!setVolumeNoop) state.volume = value;
+    },
     isMuted() { return state.muted; },
     unMute() { state.muted = false; }
   };
-  const context = runFunctions(
-    wheelCode,
-    'this.handleWheel = handleWheel;',
-    {
-      location: { pathname: '/watch' },
+  const ctx = load({
+    consts: ['LOG_PREFIX', 'VOLUME_CHANGE_EPSILON', 'WHEEL_NOTCH_MIN_PIXELS', 'WHEEL_PIXELS_PER_STEP', 'WHEEL_IDLE_RESET_MS'],
+    vars: { wheelAccumulatedPixels: 0, wheelLastEventAt: 0 },
+    functions: ['resetWheelAccumulator', 'consumeWheelStep', 'consumeWheelEvent', 'readPlayerMuted', 'safeShowOverlay', 'handleWheel'],
+    globals: {
+      Date: { now: () => 1000 },
       getVideoId: () => 'video-1',
       getPlayerFromEvent: () => player,
-      shouldAllowFullscreenThumbsScroll: () => thumbs,
+      resolveThumbsWheelMode: () => thumbs,
+      isPlayerFullscreen: () => fullscreen,
       settings: { volumeStep: 5 },
-      defaultVolumeToken: 0,
-      lastDefaultVideoId: null,
-      cancelDefaultVolumeRetry() {},
-      persistYouTubeVolumePreference(volumeValue, mutedValue) { state.persisted = [volumeValue, mutedValue]; return true; },
-      showOverlay(_player, volumeValue, mutedValue) { state.overlay = [volumeValue, mutedValue]; },
+      markManualVolumeInteraction() { state.manual++; },
+      schedulePersistYouTubeVolumePreference(v, m) { state.scheduled = [v, m]; },
+      showOverlay(_player, v, m) { state.overlay = [v, m]; },
       console: { warn(...args) { state.warnings.push(args); } }
     }
-  );
-  const event = {
-    deltaY,
-    deltaX: 0,
-    ctrlKey: false,
-    shiftKey: false,
-    altKey: false,
-    metaKey: false,
-    preventDefault() { state.prevented = true; },
-    stopImmediatePropagation() { state.stopped = true; }
-  };
-  context.handleWheel(event);
+  });
+  for (let i = 0; i < events; i++) {
+    ctx.handleWheel({
+      deltaY, deltaX: 0, deltaMode, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false,
+      preventDefault() { state.prevented++; },
+      stopImmediatePropagation() { state.stopped++; }
+    });
+  }
   return state;
 }
 
-test('wheel bem-sucedido altera, persiste e exibe o volume efetivamente reportado', () => {
-  const state = runWheel({ volume: 25, deltaY: -80 });
+test('wheel bem-sucedido altera, agenda a persistência e exibe o volume reportado', () => {
+  const state = runWheel({ volume: 25, deltaY: -100 });
   assert.equal(state.volume, 30);
-  assert.deepEqual(state.persisted, [30, false]);
+  assert.deepEqual(state.scheduled, [30, false]);
   assert.deepEqual(state.overlay, [30, false]);
-  assert.equal(state.prevented, true);
-  assert.equal(state.stopped, true);
+  assert.equal(state.prevented, 1);
+  assert.equal(state.stopped, 1);
+  assert.equal(state.manual, 1);
 });
 
-test('wheel não é consumido quando setVolume falha', () => {
-  const state = runWheel({ volume: 25, setVolumeError: true });
-  assert.equal(state.volume, 25);
-  assert.equal(state.prevented, false);
-  assert.equal(state.stopped, false);
-  assert.equal(state.persisted, null);
-  assert.equal(state.warnings.length, 1);
+test('wheel para cima com o player mudo remove o mudo', () => {
+  const state = runWheel({ volume: 25, muted: true });
+  assert.equal(state.muted, false);
+  assert.deepEqual(state.scheduled, [30, false]);
 });
 
-test('wheel não é consumido quando setVolume não altera o volume reportado', () => {
-  const state = runWheel({ volume: 25, setVolumeNoop: true });
-  assert.equal(state.volume, 25);
-  assert.equal(state.prevented, false);
-  assert.equal(state.stopped, false);
-  assert.equal(state.persisted, null);
+test('wheel não é consumido quando setVolume falha ou não altera o volume', () => {
+  for (const options of [{ setVolumeError: true }, { setVolumeNoop: true }]) {
+    const state = runWheel({ volume: 25, ...options });
+    assert.equal(state.volume, 25);
+    assert.equal(state.prevented, 0);
+    assert.equal(state.scheduled, null);
+    assert.equal(state.warnings.length, 1);
+  }
 });
 
-test('wheel nos limites não é consumido nem gera gravação desnecessária', () => {
-  const state = runWheel({ volume: 100, deltaY: -100 });
-  assert.equal(state.volume, 100);
-  assert.equal(state.prevented, false);
-  assert.equal(state.stopped, false);
-  assert.equal(state.persisted, null);
+test('nos limites fora da tela cheia o wheel não é consumido', () => {
+  const up = runWheel({ volume: 100, deltaY: -100 });
+  const down = runWheel({ volume: 0, deltaY: 100 });
+  for (const state of [up, down]) {
+    assert.equal(state.prevented, 0);
+    assert.equal(state.scheduled, null);
+    assert.equal(state.overlay, null);
+  }
+});
+
+test('nos limites em tela cheia o wheel é consumido e o indicador é exibido', () => {
+  const state = runWheel({ volume: 0, deltaY: 100, fullscreen: true });
+  assert.equal(state.prevented, 1);
+  assert.equal(state.scheduled, null);
+  assert.deepEqual(state.overlay, [0, false]);
 });
 
 test('wheel mantém rolagem nativa quando as thumbnails estão ativas', () => {
   const state = runWheel({ volume: 25, thumbs: true });
   assert.equal(state.volume, 25);
-  assert.equal(state.prevented, false);
-  assert.equal(state.persisted, null);
+  assert.equal(state.prevented, 0);
+  assert.equal(state.scheduled, null);
 });
 
-// A opção A mantém o volume padrão automático temporário e não persistente.
-const defaultVolumeCode = extract('\tfunction applyDefaultVolume(token, videoId, attempts = 0) {', '\n\tfunction handleNavigationStart()');
-test('volume padrão automático não grava a preferência nativa do YouTube', () => {
-  assert.doesNotMatch(defaultVolumeCode, /persistYouTubeVolumePreference/);
-  assert.match(defaultVolumeCode, /player\.setVolume\(settings\.defaultVolume\)/);
-  assert.match(defaultVolumeCode, /if \(!settings\.enableDefaultVolume\) return/);
+test('deltas pequenos de touchpad são consumidos sem alterar o volume até completar um passo', () => {
+  const partial = runWheel({ volume: 25, deltaY: -10, events: 3 });
+  assert.equal(partial.volume, 25);
+  assert.equal(partial.prevented, 3);
+  const full = runWheel({ volume: 25, deltaY: -10, events: 6 });
+  assert.equal(full.volume, 30);
 });
 
-// Fecha regressões nas regras de detecção e no agrupamento de observers.
-const dismissCode = extract('\tfunction isDismissThumbsButton(el) {', '\n\tfunction resetFullscreenThumbsMode()');
-class FakeElement {
-  constructor({ attrs = {}, className = '', textContent = '', inGrid = false, matchesGridToggle = false } = {}) {
-    this.attrs = attrs;
-    this.className = className;
-    this.textContent = textContent;
-    this.inGrid = inGrid;
-    this.matchesGridToggle = matchesGridToggle;
-  }
-  closest(selector) {
-    if (selector === 'button, [role="button"]') return this;
-    if (selector.includes('fullscreen-grid')) return this.inGrid ? this : null;
-    return null;
-  }
-  getAttribute(name) { return this.attrs[name] ?? null; }
-  matches(selector) { return selector === '.ytp-fullscreen-grid-expand-button' && this.matchesGridToggle; }
+// --- Detecção de controles da grade (C1/C2) -----------------------------------
+
+const gridConsts = ['THUMB_CARD_SELECTOR', 'THUMB_GRID_SELECTOR', 'MORE_VIDEOS_BUTTON_SELECTOR', 'MORE_VIDEOS_LABELS',
+  'DISMISS_LABEL_PATTERN', 'DISMISS_CLASS_PATTERN'];
+const gridCtx = load({
+  consts: gridConsts,
+  functions: ['getControlLabel', 'getMoreVideosButton', 'isDismissThumbsButton'],
+  globals: { Element: FakeElement }
+});
+
+function gridTree() {
+  const grid = new FakeElement('div', { classes: ['ytp-fullscreen-grid'] });
+  const card = new FakeElement('a', { classes: ['ytp-modern-videowall-still'], parent: grid });
+  return { grid, card };
 }
-const dismissContext = runFunctions(
-  dismissCode,
-  'this.isDismissThumbsButton = isDismissThumbsButton;',
-  { Element: FakeElement, THUMB_GRID_SELECTOR: '.ytp-fullscreen-grid, [class*="fullscreen-grid"]' }
-);
 
-test('detecção de fechamento exige contexto da grade e sinal específico', () => {
-  const unrelated = new FakeElement({ attrs: { 'aria-expanded': 'false' } });
-  const unrelatedInsideGrid = new FakeElement({ attrs: { 'aria-expanded': 'false' }, inGrid: true });
-  const closeButton = new FakeElement({ attrs: { 'aria-label': 'Fechar vídeos' }, inGrid: true });
-  assert.equal(dismissContext.isDismissThumbsButton(unrelated), false);
-  assert.equal(dismissContext.isDismissThumbsButton(unrelatedInsideGrid), false);
-  assert.equal(dismissContext.isDismissThumbsButton(closeButton), true);
+test('fechamento exige contexto da grade e rótulo com palavra inteira', () => {
+  const { grid, card } = gridTree();
+  const isDismiss = gridCtx.isDismissThumbsButton;
+  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Fechar' } })), false, 'fora da grade');
+  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Fechar' }, parent: grid })), true);
+  assert.equal(isDismiss(new FakeElement('button', { attrs: { title: 'Minimize' }, parent: grid })), true);
+  assert.equal(isDismiss(new FakeElement('button', { classes: ['ytp-grid-close-button'], parent: grid })), true);
+  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Closet tour' }, parent: grid })), false);
+  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Hideout' }, parent: grid })), false);
+  assert.equal(isDismiss(new FakeElement('button', { text: 'Close Encounters', parent: grid })), false, 'textContent é ignorado');
+  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Fechar' }, parent: card })), false, 'dentro de cartão');
+  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-expanded': 'false' }, parent: grid })), false);
 });
 
-test('MutationObserver considera alterações de classe em ancestrais com thumbnails', () => {
-  assert.match(source, /record\.attributeName === 'class' \|\| record\.attributeName === 'style'/);
-  assert.match(source, /attributeFilter: \['class', 'style', 'aria-expanded', 'aria-hidden', 'hidden'\]/);
+test('alternância reconhece só o botão de expansão ou o rótulo "mais vídeos"', () => {
+  const { grid, card } = gridTree();
+  const getToggle = gridCtx.getMoreVideosButton;
+  const expand = new FakeElement('button', { classes: ['ytp-fullscreen-grid-expand-button'] });
+  const labeled = new FakeElement('button', { attrs: { 'aria-label': 'Mostrar mais vídeos' } });
+  const english = new FakeElement('div', { attrs: { role: 'button' }, text: 'More videos' });
+  const icon = new FakeElement('span', { parent: expand });
+  assert.equal(getToggle(expand), expand);
+  assert.equal(getToggle(icon), expand, 'clique em filho do botão');
+  assert.equal(getToggle(labeled), labeled);
+  assert.equal(getToggle(english), english);
+  assert.equal(getToggle(new FakeElement('button', { attrs: { 'aria-label': 'Fechar' }, parent: grid })), null, 'botão genérico da grade');
+  assert.equal(getToggle(new FakeElement('button', { text: 'mais vídeos', parent: card })), null, 'cartão de vídeo');
 });
 
-test('cache do player é validado contra tela cheia e player principal', () => {
-  assert.match(source, /fullscreenElement\.closest\(PLAYER_SELECTOR\)/);
-  assert.match(source, /document\.querySelector\('#movie_player'\)/);
-  assert.match(source, /isCurrentPlayerReference\(cachedCurrentPlayer\)/);
+test('clique no botão de fechar encerra o modo sem passar pela alternância', () => {
+  const { grid } = gridTree();
+  const closeButton = new FakeElement('button', { attrs: { 'aria-label': 'Fechar' }, parent: grid });
+  const calls = { reset: 0, nextFrame: 0 };
+  const ctx = load({
+    consts: [...gridConsts, 'THUMBS_STATE'],
+    vars: { fullscreenThumbsState: 'active' },
+    functions: ['getControlLabel', 'getMoreVideosButton', 'isDismissThumbsButton', 'handleDocumentClick'],
+    globals: {
+      Element: FakeElement,
+      getEventTargetElement: () => closeButton,
+      getPlayerFromEvent: () => ({}),
+      getCurrentPlayer: () => ({}),
+      isPlayerFullscreen: () => true,
+      resetFullscreenThumbsMode() { calls.reset++; },
+      withFullscreenPlayerNextFrame() { calls.nextFrame++; }
+    }
+  });
+  ctx.handleDocumentClick({});
+  assert.deepEqual(calls, { reset: 1, nextFrame: 0 });
 });
 
-test('temporizadores de indicadores são independentes por elemento', () => {
-  assert.match(source, /const overlayTimersByElement = new WeakMap\(\)/);
-  assert.match(source, /function getOverlayTimerState\(element\)/);
-  assert.doesNotMatch(source, /let overlayTimer =/);
-  assert.doesNotMatch(source, /let overlayHideTimer =/);
-});
+// --- Seleção do player -----------------------------------------------------------
 
-test('modal associa labels, permite editar valores por teclado e contém o foco', () => {
-  assert.match(source, /role: 'button',[\s\S]*?tabindex: '0'/);
-  assert.match(source, /valueEl\.addEventListener\('keydown'/);
-  assert.match(source, /function getFocusableElements\(\)/);
-  assert.match(source, /shadow\.activeElement/);
-  assert.match(source, /previousFocus\.focus/);
-  assert.match(source, /createEl\('label', \{ for: inputId/);
-  assert.match(source, /aria-describedby/);
-});
-
-test('editor numérico não usa cssText concatenado', () => {
-  assert.match(source, /function setImportantStyles\(element, styles\)/);
-  assert.doesNotMatch(source, /editor\.style\.cssText/);
-  assert.doesNotMatch(source, /input\.style\.cssText/);
-  assert.doesNotMatch(source, /unitEl\.style\.cssText/);
-});
-
-test('função do evento wheel tem nomenclatura coerente', () => {
-  assert.match(source, /function handleWheel\(event\)/);
-  assert.match(source, /addEventListener\('wheel', handleWheel/);
-  assert.doesNotMatch(source, /function handleScroll\(event\)/);
-});
-
-
-// Verifica o algoritmo de seleção do player contra um player auxiliar ainda conectado.
-const playerSelectionCode = extract('\tfunction isPlayerFullscreen(player) {', '\n\tfunction isThumbsShelfInViewport');
 class FakePlayer {
   constructor(id, { visible = true, playing = false, fullscreen = false } = {}) {
     this.id = id;
+    this.visible = visible;
     this.isConnected = true;
     this.fullscreen = fullscreen;
     this.classList = { contains: name => name === 'ytp-fullscreen' && this.fullscreen };
@@ -387,79 +548,137 @@ class FakePlayer {
   }
   getVolume() { return 25; }
   setVolume() {}
-  getBoundingClientRect() { return { width: this.visible === false ? 0 : 640, height: 360 }; }
+  getBoundingClientRect() { return this.visible ? { width: 640, height: 360 } : { width: 0, height: 0 }; }
   querySelector(selector) { return selector === 'video' ? this.video : null; }
   contains(element) { return element === this; }
 }
-const auxiliaryPlayer = new FakePlayer('auxiliary', { playing: true });
-const primaryPlayer = new FakePlayer('movie_player', { visible: true });
-const fakeDocument = {
-  fullscreenElement: null,
-  querySelector(selector) { return selector === '#movie_player' ? primaryPlayer : null; },
-  querySelectorAll() { return [auxiliaryPlayer, primaryPlayer]; }
-};
-const playerSelectionContext = runFunctions(
-  playerSelectionCode,
-  'this.getCurrentPlayer = getCurrentPlayer; this.isCurrentPlayerReference = isCurrentPlayerReference;',
-  {
-    PLAYER_SELECTOR: '.html5-video-player',
-    cachedCurrentPlayer: auxiliaryPlayer,
-    document: fakeDocument,
-    Element: class FakeDomElement {},
-    isUsablePlayer: player => Boolean(player && player.isConnected && typeof player.getVolume === 'function' && typeof player.setVolume === 'function')
-  }
-);
+
+function makePlayerContext(players, { primary = null, cached = null } = {}) {
+  const fakeDocument = {
+    fullscreenElement: null,
+    querySelector(selector) {
+      if (selector === '#movie_player') return primary;
+      if (selector.endsWith('.ytp-fullscreen')) return players.find(p => p.fullscreen) || null;
+      return null;
+    },
+    querySelectorAll() { return players; }
+  };
+  return load({
+    consts: ['PLAYER_SELECTOR', 'PRIMARY_PLAYER_SELECTOR'],
+    vars: { cachedCurrentPlayer: cached },
+    functions: ['isUsablePlayer', 'findFullscreenPlayer', 'findPrimaryPlayer', 'isCurrentPlayerReference', 'getCurrentPlayer'],
+    globals: { document: fakeDocument, Element: class {} }
+  });
+}
+
 test('cache descarta player auxiliar quando #movie_player continua disponível', () => {
-  assert.equal(playerSelectionContext.isCurrentPlayerReference(auxiliaryPlayer), false);
-  assert.equal(playerSelectionContext.getCurrentPlayer(), primaryPlayer);
+  const auxiliary = new FakePlayer('auxiliary', { playing: true });
+  const primary = new FakePlayer('movie_player');
+  const ctx = makePlayerContext([auxiliary, primary], { primary, cached: auxiliary });
+  assert.equal(ctx.isCurrentPlayerReference(auxiliary), false);
+  assert.equal(ctx.getCurrentPlayer(), primary);
 });
 
-// Testa a função real que mantém temporizadores separados por elemento.
-const overlayTimerCode = extract('\tfunction getOverlayTimerState(element) {', '\n\tfunction showOverlay(player, volume, muted = false) {');
-const overlayTimerContext = runFunctions(
-  overlayTimerCode,
-  'this.getOverlayTimerState = getOverlayTimerState;',
-  { overlayTimersByElement: new WeakMap() }
-);
-test('estado de temporizadores real é isolado por overlay', () => {
-  const firstElement = {};
+test('player em tela cheia tem prioridade mesmo depois de um player tocando', () => {
+  const playing = new FakePlayer('playing', { playing: true });
+  const fullscreen = new FakePlayer('fullscreen', { fullscreen: true });
+  const primary = new FakePlayer('movie_player');
+  const ctx = makePlayerContext([playing, fullscreen, primary], { primary });
+  assert.equal(ctx.getCurrentPlayer(true), fullscreen);
+});
+
+test('sem player principal, prefere visível tocando e ignora invisíveis', () => {
+  const hidden = new FakePlayer('hidden', { visible: false, playing: true });
+  const idle = new FakePlayer('idle');
+  const playing = new FakePlayer('playing', { playing: true });
+  const ctx = makePlayerContext([hidden, idle, playing]);
+  assert.equal(ctx.getCurrentPlayer(true), playing);
+  const onlyHidden = makePlayerContext([hidden]);
+  assert.equal(onlyHidden.getCurrentPlayer(true), hidden, 'recorre a qualquer player utilizável');
+});
+
+// --- MutationObserver ------------------------------------------------------------
+
+class MutationElement {
+  constructor({ childCard = false, matches = false } = {}) { this.childCard = childCard; this.matchesValue = matches; }
+  matches() { return this.matchesValue; }
+  querySelector(selector) { return this.childCard && selector.includes('videowall-still') ? {} : null; }
+  closest() { return null; }
+}
+
+test('filtro reconhece mudança de classe em ancestral de thumbnail e ignora estilo', () => {
+  const ctx = load({
+    consts: ['THUMB_CARD_SELECTOR', 'THUMB_GRID_SELECTOR', 'THUMB_RELEVANT_SELECTOR'],
+    functions: ['nodeContainsThumbs', 'isRelevantThumbsMutation'],
+    globals: { Element: MutationElement }
+  });
+  const player = new MutationElement();
+  const ancestor = new MutationElement({ childCard: true });
+  const check = attributeName => ctx.isRelevantThumbsMutation({ type: 'attributes', attributeName, target: ancestor }, player);
+  assert.equal(check('class'), true);
+  assert.equal(check('hidden'), true);
+  assert.equal(check('style'), false);
+  assert.equal(check('title'), false);
+  assert.equal(ctx.isRelevantThumbsMutation({ type: 'attributes', attributeName: 'style', target: player }, player), true);
+});
+
+test('observer não acompanha atributos de estilo', () => {
+  let options = null;
+  const ctx = load({
+    consts: ['THUMBS_STATE'],
+    vars: { fullscreenThumbsState: 'opening', fullscreenThumbsObserver: null, fullscreenThumbsObservedPlayer: null },
+    functions: ['observeFullscreenThumbs'],
+    globals: {
+      MutationObserver: class { observe(_target, opts) { options = opts; } disconnect() {} }
+    }
+  });
+  ctx.observeFullscreenThumbs({});
+  assert.ok(options.attributeFilter.includes('class'));
+  assert.ok(!options.attributeFilter.includes('style'));
+});
+
+// --- Indicador -----------------------------------------------------------------
+
+test('estado de temporizadores é isolado por indicador', () => {
+  const ctx = load({ vars: { overlayTimersByElement: new WeakMap() }, functions: ['getOverlayTimerState'] });
+  const first = ctx.getOverlayTimerState({});
   const secondElement = {};
-  const firstState = overlayTimerContext.getOverlayTimerState(firstElement);
-  const secondState = overlayTimerContext.getOverlayTimerState(secondElement);
-  assert.notEqual(firstState, secondState);
-  assert.equal(overlayTimerContext.getOverlayTimerState(firstElement), firstState);
+  const second = ctx.getOverlayTimerState(secondElement);
+  assert.notEqual(first, second);
+  assert.equal(ctx.getOverlayTimerState(secondElement), second);
 });
 
-// Executa a função real do volume automático para comprovar a opção A.
-const applyDefaultCode = extract('\tfunction applyDefaultVolume(token, videoId, attempts = 0) {', '\n\tfunction handleNavigationStart()');
+test('ícone do indicador reflete mudo e faixa de volume', () => {
+  const ctx = load({ functions: ['getVolumeIcon'] });
+  assert.equal(ctx.getVolumeIcon(40, true), '🔇');
+  assert.equal(ctx.getVolumeIcon(0, false), '🔇');
+  assert.equal(ctx.getVolumeIcon(49, false), '🔉');
+  assert.equal(ctx.getVolumeIcon(50, false), '🔊');
+});
+
+// --- Volume padrão automático ("opção A": temporário, não persistente) -------------
+
 test('volume padrão automático altera só o player e não persiste a preferência', () => {
   let currentVolume = 15;
   let persisted = false;
-  const player = {
-    isConnected: true,
-    getVolume() { return currentVolume; },
-    setVolume(value) { currentVolume = value; }
-  };
-  const ctx = runFunctions(
-    applyDefaultCode,
-    'this.applyDefaultVolume = applyDefaultVolume;',
-    {
-      defaultVolumeRetryTimer: null,
-      defaultVolumeToken: 4,
+  const player = { isConnected: true, getVolume: () => currentVolume, setVolume(v) { currentVolume = v; } };
+  const ctx = load({
+    consts: ['DEFAULT_VOLUME_MAX_ATTEMPTS', 'DEFAULT_VOLUME_RETRY_MS', 'DEFAULT_VOLUME_TOLERANCE'],
+    vars: { defaultVolumeRetryTimer: null, defaultVolumeToken: 4, lastDefaultVideoId: null },
+    functions: ['isUsablePlayer', 'applyDefaultVolume'],
+    globals: {
       getVideoId: () => 'video-A',
       settings: { enableDefaultVolume: true, defaultVolume: 42 },
       getCurrentPlayer: () => player,
-      getPlayer: value => value,
       cancelDefaultVolumeRetry() {},
-      lastDefaultVideoId: null,
       persistYouTubeVolumePreference() { persisted = true; },
+      schedulePersistYouTubeVolumePreference() { persisted = true; },
       setTimeout() { return 1; }
     }
-  );
+  });
   ctx.applyDefaultVolume(4, 'video-A');
   assert.equal(currentVolume, 42);
-  assert.equal(ctx.lastDefaultVideoId, 'video-A');
-  assert.equal(persisted, false);
+  assert.equal(ctx.__get('lastDefaultVideoId'), 'video-A');
 
   ctx.settings.enableDefaultVolume = false;
   currentVolume = 19;
@@ -468,29 +687,126 @@ test('volume padrão automático altera só o player e não persiste a preferên
   assert.equal(persisted, false);
 });
 
-// Exercita a filtragem real de mutações de atributos em ancestrais genéricos.
-const mutationCode = extract('\tfunction nodeContainsThumbs(node) {', '\n\tfunction observeFullscreenThumbs(player) {');
-class MutationElement {
-  constructor({ childCard = false, matches = false } = {}) { this.childCard = childCard; this.matchesValue = matches; }
-  matches() { return this.matchesValue; }
-  querySelector(selector) { return this.childCard && selector.includes('videowall-still') ? {} : null; }
-  closest() { return null; }
-}
-const mutationContext = runFunctions(
-  mutationCode,
-  'this.isRelevantThumbsMutation = isRelevantThumbsMutation;',
-  {
-    Element: MutationElement,
-    THUMB_RELEVANT_SELECTOR: '.thumb-card, .thumb-grid',
-    THUMB_GRID_SELECTOR: '.thumb-grid',
-    THUMB_CARD_SELECTOR: '.videowall-still'
-  }
-);
-test('filtro real reconhece mudança de classe em ancestral de thumbnail', () => {
-  const player = new MutationElement();
-  const ancestor = new MutationElement({ childCard: true });
-  assert.equal(mutationContext.isRelevantThumbsMutation({ type: 'attributes', attributeName: 'class', target: ancestor }, player), true);
-  assert.equal(mutationContext.isRelevantThumbsMutation({ type: 'attributes', attributeName: 'title', target: ancestor }, player), false);
+test('volume padrão automático respeita o token e o limite de tentativas', () => {
+  let scheduled = 0;
+  const ctx = load({
+    consts: ['DEFAULT_VOLUME_MAX_ATTEMPTS', 'DEFAULT_VOLUME_RETRY_MS', 'DEFAULT_VOLUME_TOLERANCE'],
+    vars: { defaultVolumeRetryTimer: null, defaultVolumeToken: 2, lastDefaultVideoId: null },
+    functions: ['isUsablePlayer', 'applyDefaultVolume'],
+    globals: {
+      getVideoId: () => 'video-B',
+      settings: { enableDefaultVolume: true, defaultVolume: 42 },
+      getCurrentPlayer: () => null,
+      cancelDefaultVolumeRetry() {},
+      setTimeout() { scheduled++; return 1; }
+    }
+  });
+  ctx.applyDefaultVolume(1, 'video-B');
+  assert.equal(scheduled, 0, 'token obsoleto não agenda nova tentativa');
+  ctx.applyDefaultVolume(2, 'video-B', 29);
+  assert.equal(scheduled, 1);
+  ctx.applyDefaultVolume(2, 'video-B', 30);
+  assert.equal(scheduled, 1, 'para após o limite de tentativas');
 });
 
-process.stdout.write(`\n${passed} testes passaram.\n`);
+// --- Interação manual ----------------------------------------------------------------
+
+function makeInteractionContext(body) {
+  let manual = 0;
+  const ctx = load({
+    consts: ['PLAYER_SELECTOR', 'VOLUME_CONTROL_SELECTOR', 'VOLUME_SHORTCUT_KEYS', 'SETTINGS_ID', 'SETTINGS_EDITOR_ATTRIBUTE', 'SETTINGS_UI_SELECTOR'],
+    functions: ['getEventPath', 'getEventTargetElement', 'isFromSettingsUi', 'handleUserVolumeInteraction'],
+    globals: {
+      Element: FakeElement,
+      document: { body, documentElement: new FakeElement('html') },
+      getVideoId: () => 'video-1',
+      markManualVolumeInteraction() { manual++; }
+    }
+  });
+  return { ctx, manual: () => manual };
+}
+
+test('atalhos de volume com foco no documento cancelam o volume automático', () => {
+  const body = new FakeElement('body');
+  const { ctx, manual } = makeInteractionContext(body);
+  ctx.handleUserVolumeInteraction({ type: 'keydown', key: 'ArrowUp', target: body });
+  assert.equal(manual(), 1);
+  ctx.handleUserVolumeInteraction({ type: 'keydown', key: 'a', target: body });
+  assert.equal(manual(), 1);
+});
+
+test('teclas dentro do modal de configurações não contam como interação de volume', () => {
+  const body = new FakeElement('body');
+  const host = new FakeElement('div', { attrs: { id: 'vm-youtube-settings' }, parent: body });
+  const { ctx, manual } = makeInteractionContext(body);
+  ctx.handleUserVolumeInteraction({ type: 'keydown', key: 'ArrowUp', target: host });
+  assert.equal(manual(), 0);
+});
+
+// --- Interface de configurações (estrutura) -------------------------------------------
+
+test('modal associa labels, isola teclado e contém o foco', () => {
+  const openSettings = extractFunction('openSettings');
+  assert.match(openSettings, /for \(const type of \['keydown', 'keyup', 'keypress'\]\)/);
+  assert.match(openSettings, /event\.stopPropagation\(\)/);
+  assert.match(openSettings, /getSettingsMountRoot\(\)/);
+  assert.match(extractFunction('createRangeSettingControl'), /createEl\('label', \{ for: inputId/);
+  assert.match(extractFunction('handleSettingsTab'), /shadow\.activeElement/);
+  assert.match(extractFunction('openInlineNumberEditor'), /addEventListener\('resize', onResize\)/);
+});
+
+test('estilos dinâmicos não usam cssText concatenado', () => {
+  assert.doesNotMatch(source, /\.style\.cssText/);
+});
+
+test('indicadores usam atributo próprio em vez de id repetido', () => {
+  assert.doesNotMatch(source, /OVERLAY_ID/);
+  assert.match(extractFunction('createOverlayElement'), /\[OVERLAY_ATTRIBUTE\]: '1'/);
+});
+
+// --- Inicialização completa em ambiente simulado -----------------------------------------
+
+test('o userscript inicializa e registra seus ouvintes sem erros', () => {
+  const listeners = [];
+  const menu = [];
+  const target = name => ({
+    addEventListener(type) { listeners.push(`${name}:${type}`); },
+    removeEventListener() {}
+  });
+  const documentElement = { hasAttribute: () => false, setAttribute() {} };
+  const fakeWindow = {
+    ...target('window'),
+    localStorage: createStorage(),
+    sessionStorage: createStorage()
+  };
+  fakeWindow.top = fakeWindow;
+  fakeWindow.self = fakeWindow;
+  const sandbox = {
+    window: fakeWindow,
+    document: { ...target('document'), documentElement, querySelector: () => null, querySelectorAll: () => [] },
+    location: { pathname: '/', search: '' },
+    URLSearchParams,
+    GM_getValue: (_key, fallback) => fallback,
+    GM_setValue() {},
+    GM_registerMenuCommand: (name, callback) => menu.push([name, typeof callback]),
+    console
+  };
+  vm.runInNewContext(source, sandbox, { timeout: 1000 });
+  assert.deepEqual(menu, [['Configurações do controle de volume', 'function']]);
+  for (const expected of ['window:wheel', 'document:click', 'document:keydown', 'document:fullscreenchange',
+    'window:yt-navigate-start', 'window:yt-navigate-finish', 'window:pagehide']) {
+    assert.ok(listeners.includes(expected), `ouvinte ausente: ${expected}`);
+  }
+});
+
+// --- Resultado -------------------------------------------------------------------------
+
+if (failures.length) {
+  process.stdout.write(`\n${failures.length} teste(s) falharam:\n`);
+  for (const { name, error } of failures) {
+    process.stdout.write(`\n✗ ${name}\n${error.stack}\n`);
+  }
+  process.exitCode = 1;
+} else {
+  process.stdout.write(`\n${passed} testes passaram.\n`);
+}

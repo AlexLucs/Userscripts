@@ -4,12 +4,19 @@ on:
   push:
   pull_request:
 
+# O workflow só lê o repositório; nenhum token com permissão de escrita é necessário.
+permissions:
+  contents: read
+
 jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
+      # Recomendação: fixar as actions pelo SHA completo do commit da versão desejada.
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:

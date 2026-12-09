@@ -10,6 +10,7 @@ Userscript para controlar o volume dos vídeos do YouTube com a roda do mouse, s
 - Permite editar os valores numéricos diretamente, além de utilizar os controles deslizantes.
 - Em tela cheia, alterna entre o controle de volume e a navegação das thumbnails de "Mostrar mais vídeos".
 - Sincroniza alterações manuais feitas pelo scroll com a preferência de volume que o YouTube mantém no navegador.
+- Funciona com rodas convencionais, rodas de alta resolução e touchpads.
 - Mantém os indicadores e seus temporizadores independentes por player.
 
 ## Instalação
@@ -17,11 +18,11 @@ Userscript para controlar o volume dos vídeos do YouTube com a roda do mouse, s
 1. Instale um gerenciador de userscripts compatível com as APIs GM utilizadas pelo script. O desenvolvimento e os testes manuais deste projeto foram realizados no Firefox com Violentmonkey.
 2. Abra o arquivo [`youtube-volume.user.js`](./youtube-volume.user.js) no GitHub e escolha a opção de instalação apresentada pelo gerenciador. Também é possível instalar diretamente pela URL raw:
 
-   `https://raw.githubusercontent.com/AlexLucs/Userscripts/main/youtube-volume.user.js`
+   `https://raw.githubusercontent.com/AlexLucs/Userscripts/release/youtube-volume.user.js`
 
 3. Confirme a instalação no gerenciador e recarregue as páginas do YouTube já abertas.
 
-O cabeçalho do userscript contém `@updateURL` e `@downloadURL` apontando para o arquivo principal do repositório. As atualizações dependem do mecanismo e da configuração do gerenciador instalado.
+O cabeçalho do userscript contém `@updateURL` e `@downloadURL` apontando para o branch `release`. Assim, alterações em `main` só chegam aos usuários quando uma versão é publicada (veja [Publicação de versões](#publicação-de-versões)). As atualizações dependem do mecanismo e da configuração do gerenciador instalado.
 
 ## Como usar
 
@@ -32,9 +33,11 @@ Em uma página de vídeo (`/watch`), posicione o ponteiro sobre o player e use a
 - Rolagem para cima: aumenta o volume.
 - Rolagem para baixo: diminui o volume.
 
-O incremento padrão é de 5 pontos percentuais por evento de roda. O valor pode ser alterado nas configurações.
+O incremento padrão é de 5 pontos percentuais por clique da roda. O valor pode ser alterado nas configurações.
 
-O userscript só intercepta o evento quando consegue aplicar a alteração. Nos limites de 0% e 100%, não consome o evento, permitindo que a rolagem nativa continue disponível. Rolagens horizontais e eventos modificados por Ctrl, Shift, Alt ou Meta não são usados para controlar o volume.
+Rodas convencionais geram um passo por clique. Touchpads e rodas de alta resolução, que emitem muitos deslocamentos pequenos, acumulam cerca de 60 px de rolagem por passo; enquanto o gesto ainda não completou um passo, a página não rola sob o player.
+
+O userscript só intercepta o evento quando consegue aplicar a alteração. Nos limites de 0% e 100%, fora da tela cheia, não consome o evento, permitindo que a página continue rolando. Em tela cheia, o evento é consumido também nos limites e o indicador é exibido, para que a rolagem não abra a grade nativa de "Mais vídeos". Rolagens horizontais e eventos modificados por Ctrl, Shift, Alt ou Meta não são usados para controlar o volume.
 
 ### Thumbnails em tela cheia
 
@@ -46,7 +49,7 @@ Quando o player está em tela cheia:
 - `Esc` encerra o estado de navegação do userscript; o YouTube ainda pode tratar a tecla de acordo com o comportamento nativo da interface.
 - Quando os cartões de vídeo deixam de estar visíveis, o userscript retorna automaticamente ao controle de volume.
 
-A presença de elementos da grade no DOM, por si só, não ativa o modo de thumbnails. A ativação é explícita, pelo botão ou atalho.
+A presença de elementos da grade no DOM, por si só, não ativa o modo de thumbnails. A ativação é explícita, pelo botão ou atalho. Botões de fechar/minimizar da grade são reconhecidos pelo rótulo acessível (`aria-label`, `title`) ou pela classe, nunca pelo título dos vídeos exibidos.
 
 ### Configurações
 
@@ -60,15 +63,21 @@ Abra o menu do gerenciador de userscripts e selecione **Configurações do contr
 | Duração do indicador | 1000 ms | 250–3000 ms | 250 ms |
 | Tamanho do indicador | 36 px | 14–96 px | 1 px |
 
-Os valores numéricos podem ser alterados clicando no percentual/valor ao lado do slider ou focando esse controle e pressionando Enter ou Espaço. Durante a edição, Enter confirma, Esc cancela e Tab confirma e move o foco para o próximo controle.
+Os valores numéricos podem ser alterados clicando no percentual/valor ao lado do slider ou focando esse controle e pressionando Enter ou Espaço. Durante a edição, Enter confirma, Esc cancela e Tab confirma e move o foco para o próximo controle. Redimensionar a janela confirma e fecha o editor.
 
-**Comportamento do volume padrão automático:** quando ativado, o valor configurado é aplicado temporariamente ao player ao abrir cada vídeo. Essa operação não grava o valor em `yt-player-volume`; a preferência nativa do YouTube permanece preservada. Uma interação manual de volume cancela tentativas automáticas ainda pendentes.
+Enquanto o painel está aberto, as teclas pressionadas nele não acionam os atalhos do YouTube. O painel também pode ser aberto com o player em tela cheia.
+
+**Comportamento do volume padrão automático:** quando ativado, o valor configurado é aplicado temporariamente ao player ao abrir cada vídeo. Essa operação não grava o valor em `yt-player-volume`; a preferência nativa do YouTube permanece preservada. Uma interação manual de volume (scroll, controles do player ou os atalhos ↑, ↓ e M) cancela tentativas automáticas ainda pendentes.
+
+Essa política é chamada de **opção A** no histórico do projeto. Durante a versão 1.8.0 foram consideradas duas alternativas: (A) aplicar o volume padrão só ao player em memória, sem tocar na preferência nativa, ou (B) gravar o volume padrão também em `yt-player-volume`. A opção A foi mantida para que desativar o recurso devolva o usuário exatamente à preferência que o YouTube já guardava.
 
 ## Persistência e armazenamento
 
 As configurações do userscript são guardadas pelo gerenciador por meio de `GM_getValue` e `GM_setValue`, portanto não dependem da edição do código-fonte.
 
-Quando o volume é alterado manualmente pelo scroll, o script também tenta atualizar a preferência interna `yt-player-volume` em `localStorage` e `sessionStorage`. A atualização preserva campos adicionais quando reconhece o formato do registro. Se o formato encontrado for desconhecido ou inválido, o script não o substitui automaticamente.
+Quando o volume é alterado manualmente pelo scroll, o script também atualiza a preferência interna `yt-player-volume` em `localStorage` e `sessionStorage`. A gravação é agrupada: uma sequência rápida de rolagens grava apenas o valor final, cerca de 300 ms depois do último evento, e qualquer valor pendente é gravado ao navegar para outro vídeo ou sair da página.
+
+A atualização só acontece em registros que já existem e cujo formato é reconhecido, preservando campos adicionais. O userscript não cria o registro quando ele não existe: nesse caso, a preferência passa a ser sincronizada depois que o próprio YouTube gravá-la (por exemplo, após um ajuste de volume pelo controle nativo). Formatos desconhecidos ou inválidos também não são substituídos.
 
 `yt-player-volume` é uma estrutura interna do YouTube, não uma API pública estável. O YouTube pode alterar seu formato ou comportamento em atualizações futuras. Se isso acontecer, a persistência poderá deixar de funcionar até que o novo formato seja analisado. O funcionamento do áudio e o volume em memória continuam dependendo do player do YouTube.
 
@@ -76,7 +85,7 @@ A opção **Volume padrão automático** não altera essa preferência persistid
 
 ## Compatibilidade e limitações
 
-- O userscript corresponde a `www.youtube.com` e declara `@noframes`.
+- O userscript corresponde somente a `https://www.youtube.com/*` e declara `@noframes`.
 - Utiliza as APIs GM legadas `GM_getValue`, `GM_setValue` e `GM_registerMenuCommand`.
 - O ambiente validado manualmente durante o desenvolvimento foi Firefox com Violentmonkey.
 - Não há dependências JavaScript externas.
@@ -100,20 +109,34 @@ Ou execute as duas verificações em sequência:
 npm run validate
 ```
 
-A suíte `tests/run.js` extrai e executa funções reais do userscript em ambientes simulados e complementa a execução com verificações estruturais. Ela cobre, entre outros pontos:
+A suíte `tests/run.js` extrai as funções reais do userscript pelo nome e as executa em sandboxes do `node:vm`, com dependências e um DOM mínimo simulados. Poucas verificações continuam estruturais (por exemplo, a montagem do modal, que depende de Shadow DOM real). Ela cobre, entre outros pontos:
 
 - Normalização de configurações e valores booleanos.
-- Persistência de volume e estado de mudo.
-- Preservação de metadados dos envelopes reconhecidos.
-- Não sobrescrita de formatos desconhecidos ou corrompidos.
-- Tratamento de falhas de `setVolume()` e dos limites de volume.
-- Preservação do scroll nativo durante a navegação das thumbnails.
-- Política temporária do volume padrão automático.
-- Detecção de fechamento da grade e estrutura do `MutationObserver`.
-- Cache do player, temporizadores por overlay e acessibilidade básica do modal.
-- Correspondência entre a versão do cabeçalho e a versão exibida na interface.
+- Persistência de volume e mudo, preservação de metadados, não criação de registros ausentes e não sobrescrita de formatos desconhecidos.
+- Agrupamento (debounce) e gravação imediata (flush) da preferência.
+- Acumulador da roda para touchpads e rodas convencionais.
+- `handleWheel()`: sucesso, falhas de `setVolume()`, limites dentro e fora da tela cheia, mudo e thumbnails ativas.
+- Detecção dos botões de alternância e de fechamento da grade e a ordem de avaliação no clique.
+- Seleção do player (tela cheia, `#movie_player`, players auxiliares e invisíveis).
+- Filtro e opções do `MutationObserver`.
+- Volume padrão automático: política temporária, token e limite de tentativas.
+- Interações manuais de volume e isolamento do modal.
+- Inicialização completa do script em ambiente simulado.
+- Correspondência entre as versões do cabeçalho, da interface, do `package.json` e do `CHANGELOG.md`.
 
-O workflow `.github/workflows/validate.yml` executa a verificação de sintaxe e a suíte de testes em pushes e pull requests. Os testes automatizados não substituem testes manuais na interface real do YouTube; seletores, eventos e persistência interna continuam sujeitos a alterações do site.
+O executor lista todas as falhas ao final e retorna código de saída diferente de zero quando algum teste falha.
+
+O workflow `.github/workflows/validate.yml` executa a verificação de sintaxe e a suíte de testes em pushes e pull requests, com permissão somente de leitura no repositório. Os testes automatizados não substituem testes manuais na interface real do YouTube; seletores, eventos e persistência interna continuam sujeitos a alterações do site.
+
+## Publicação de versões
+
+O desenvolvimento acontece em `main`. Os gerenciadores de userscripts buscam atualizações no branch `release`, que deve receber apenas versões prontas:
+
+1. Atualize a versão em `@version`, `SCRIPT_VERSION`, `package.json` e no `CHANGELOG.md` (os testes exigem que as quatro coincidam).
+2. Execute `npm run validate`.
+3. Publique: `git push origin main:release`.
+
+> Ao migrar da 1.8.0, crie o branch `release` antes ou logo depois de publicar a 1.9.0 em `main`. Instalações da 1.8.0 ainda consultam `main`, recebem a 1.9.0 e, a partir dela, passam a consultar `release`; se o branch não existir, as atualizações seguintes falharão.
 
 ## Estrutura do projeto
 
@@ -121,6 +144,8 @@ O workflow `.github/workflows/validate.yml` executa a verificação de sintaxe e
 youtube-volume.user.js       # Userscript distribuído
 README.md                    # Documentação
 CHANGELOG.md                 # Histórico de versões
+context.md                   # Contexto técnico e decisões do projeto
+LICENSE                      # Licença MIT
 package.json                 # Comandos de validação sem dependências externas
 tests/run.js                 # Testes automatizados
 .github/workflows/validate.yml
@@ -128,4 +153,4 @@ tests/run.js                 # Testes automatizados
 
 ## Licença
 
-O cabeçalho do userscript declara a licença MIT.
+Distribuído sob a licença MIT. Consulte o arquivo [`LICENSE`](./LICENSE).

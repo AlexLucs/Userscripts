@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.8.0
+// @version      1.9.0
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
 // @supportURL   https://github.com/AlexLucs/Userscripts/issues
-// @updateURL    https://raw.githubusercontent.com/AlexLucs/Userscripts/main/youtube-volume.user.js
-// @downloadURL  https://raw.githubusercontent.com/AlexLucs/Userscripts/main/youtube-volume.user.js
-// @match        *://www.youtube.com/*
+// @updateURL    https://raw.githubusercontent.com/AlexLucs/Userscripts/release/youtube-volume.user.js
+// @downloadURL  https://raw.githubusercontent.com/AlexLucs/Userscripts/release/youtube-volume.user.js
+// @match        https://www.youtube.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
@@ -24,8 +24,8 @@
 	if (window.top !== window.self || document.documentElement.hasAttribute(INSTALL_MARKER)) return;
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
-	// === DEFAULT SETTINGS ===
-	const SCRIPT_VERSION = '1.8.0';
+	// === CONFIGURAÇÕES PADRÃO E CONSTANTES ===
+	const SCRIPT_VERSION = '1.9.0';
 	// Fonte única para valores padrão, limites, incrementos e unidades das configurações.
 	const SETTING_SPECS = Object.freeze({
 		volumeStep: Object.freeze({ defaultValue: 5, min: 1, max: 50, step: 1, unit: '%' }),
@@ -38,17 +38,51 @@
 		Object.entries(SETTING_SPECS).map(([key, spec]) => [key, spec.defaultValue])
 	));
 	const STORAGE_KEY = 'youtubeVolumeSettings';
-	const OVERLAY_ID = 'vm-youtube-volume-overlay';
+	const LOG_PREFIX = '[YouTube Volume Control]';
+
+	// Interface própria.
+	const OVERLAY_ATTRIBUTE = 'data-vm-youtube-volume-overlay';
+	const OVERLAY_SELECTOR = `[${OVERLAY_ATTRIBUTE}]`;
+	const OVERLAY_HIDDEN_TRANSFORM = 'translateY(-4px) scale(0.97)';
+	const OVERLAY_VISIBLE_TRANSFORM = 'translateY(0) scale(1)';
+	const OVERLAY_HIDE_TRANSITION_MS = 150;
 	const SETTINGS_ID = 'vm-youtube-settings';
+	const SETTINGS_EDITOR_ATTRIBUTE = 'data-vm-youtube-volume-editor';
+	const SETTINGS_UI_SELECTOR = `#${SETTINGS_ID}, [${SETTINGS_EDITOR_ATTRIBUTE}]`;
 	const SETTINGS_CLOSE_EVENT = 'vm-youtube-volume-close-settings';
+
+	// Player e preferências internas do YouTube.
 	const PLAYER_SELECTOR = '.html5-video-player';
+	const PRIMARY_PLAYER_SELECTOR = '#movie_player';
 	const VOLUME_CONTROL_SELECTOR = '.ytp-volume-panel, .ytp-mute-button, .ytp-volume-slider, .ytp-volume-control';
+	const VOLUME_SHORTCUT_KEYS = Object.freeze(['arrowup', 'arrowdown', 'm']);
 	const YOUTUBE_VOLUME_STORAGE_KEY = 'yt-player-volume';
 	const YOUTUBE_VOLUME_STORAGE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-	const warnedVolumeStorageTypes = new Set();
+	const VOLUME_WRITE_RESULT = Object.freeze({ WRITTEN: 'written', ABSENT: 'absent', UNRECOGNIZED: 'unrecognized' });
+	const PERSIST_DEBOUNCE_MS = 300;
+	// Diferença mínima para considerar que o player aplicou a alteração pedida.
+	const VOLUME_CHANGE_EPSILON = 0.5;
+
+	// Roda do mouse / touchpad.
+	// Eventos com |deltaY| a partir deste valor (ou em linhas/páginas) equivalem a um "clique" da roda.
+	const WHEEL_NOTCH_MIN_PIXELS = 30;
+	// Deltas pequenos (touchpads, rodas de alta resolução) são acumulados até este total por passo.
+	const WHEEL_PIXELS_PER_STEP = 60;
+	const WHEEL_IDLE_RESET_MS = 200;
+
+	// Volume padrão automático.
+	const DEFAULT_VOLUME_MAX_ATTEMPTS = 30;
+	const DEFAULT_VOLUME_RETRY_MS = 250;
+	const DEFAULT_VOLUME_TOLERANCE = 1;
+
+	// Grade de thumbnails ("Mais vídeos") em tela cheia.
 	const THUMB_CARD_SELECTOR = '.ytp-modern-videowall-still, .ytp-videowall-still';
 	const THUMB_GRID_SELECTOR = '.ytp-fullscreen-grid, .ytp-fullscreen-grid-main-content, .ytp-fullscreen-grid-stills, .ytp-fullscreen-grid-stills-container, [class*="fullscreen-grid"]';
 	const THUMB_RELEVANT_SELECTOR = `${THUMB_CARD_SELECTOR}, ${THUMB_GRID_SELECTOR}, .ytp-more-videos`;
+	const MORE_VIDEOS_BUTTON_SELECTOR = '.ytp-fullscreen-grid-expand-button';
+	const MORE_VIDEOS_LABELS = Object.freeze(['mais vídeos', 'more videos']);
+	const DISMISS_LABEL_PATTERN = /\b(?:minimizar|minimize|fechar|close|ocultar|hide|recolher|collapse|remover|remove)\b/i;
+	const DISMISS_CLASS_PATTERN = /(?:^|[-_ ])(?:close|dismiss|collapse|minimize)(?:$|[-_ ])/i;
 	const THUMBS_OPEN_TIMEOUT_MS = 5000;
 	const THUMBS_EXIT_CHECK_DELAY_MS = 160;
 	const THUMBS_STATE = Object.freeze({ VOLUME: 'volume', OPENING: 'opening', ACTIVE: 'active' });
@@ -58,11 +92,15 @@
 	const overlayPartsByElement = new WeakMap();
 	const overlayTypographyByElement = new WeakMap();
 	const overlayTimersByElement = new WeakMap();
+	const warnedVolumeStorageTypes = new Set();
 	let cachedCurrentPlayer = null;
-	let activeOverlay = null;
 	let lastDefaultVideoId = null;
 	let defaultVolumeToken = 0;
 	let defaultVolumeRetryTimer = null;
+	let pendingVolumePreference = null;
+	let persistVolumeTimer = null;
+	let wheelAccumulatedPixels = 0;
+	let wheelLastEventAt = 0;
 	let fullscreenThumbsState = THUMBS_STATE.VOLUME;
 	let fullscreenThumbsObserver = null;
 	let fullscreenThumbsObservedPlayer = null;
@@ -71,7 +109,7 @@
 	let fullscreenThumbsSyncFrame = null;
 	let activeInlineEditor = null;
 
-	// === SETTINGS STORAGE ===
+	// === ARMAZENAMENTO DAS CONFIGURAÇÕES ===
 	function normalizeSettingValue(key, value) {
 		const spec = SETTING_SPECS[key];
 		if (!spec) return value;
@@ -103,20 +141,25 @@
 		}
 	}
 
+	// A tipografia dos indicadores é reaplicada por getOverlay() na próxima exibição.
 	function saveSettings(newSettings) {
 		const sanitized = normalizeSettings(newSettings);
 		try {
 			GM_setValue(STORAGE_KEY, sanitized);
 			settings = sanitized;
-			if (activeOverlay) applyOverlayTypography(activeOverlay);
 			return true;
 		} catch (error) {
-			console.error('[YouTube Volume Control] Falha ao salvar configurações:', error);
+			console.error(`${LOG_PREFIX} Falha ao salvar configurações:`, error);
 			return false;
 		}
 	}
 
-	// === FULLSCREEN THUMBS / "MORE VIDEOS" STATE ===
+	// === SELEÇÃO DO PLAYER ===
+	function isUsablePlayer(player) {
+		return Boolean(player && player.isConnected &&
+			typeof player.getVolume === 'function' && typeof player.setVolume === 'function');
+	}
+
 	function isPlayerFullscreen(player) {
 		if (!player || !player.isConnected) return false;
 		const fullscreenElement = document.fullscreenElement;
@@ -124,63 +167,93 @@
 			Boolean(fullscreenElement && (fullscreenElement === player || player.contains(fullscreenElement)));
 	}
 
-	function isUsablePlayer(player) {
-		return Boolean(player && player.isConnected &&
-			typeof player.getVolume === 'function' && typeof player.setVolume === 'function');
+	// Localiza o player em tela cheia pela API de fullscreen ou pela classe aplicada pelo YouTube.
+	function findFullscreenPlayer() {
+		const fullscreenElement = document.fullscreenElement;
+		const candidate = (fullscreenElement instanceof Element ? fullscreenElement.closest(PLAYER_SELECTOR) : null) ||
+			document.querySelector(`${PLAYER_SELECTOR}.ytp-fullscreen`);
+		return isUsablePlayer(candidate) ? candidate : null;
+	}
+
+	function findPrimaryPlayer() {
+		const candidate = document.querySelector(PRIMARY_PLAYER_SELECTOR);
+		return isUsablePlayer(candidate) ? candidate : null;
 	}
 
 	function invalidateCurrentPlayerCache() {
 		cachedCurrentPlayer = null;
 	}
 
-	// Confirma que o cache ainda representa o player principal ou o player em tela cheia.
+	// Confirma que o cache ainda representa o player em tela cheia ou o principal.
 	// Estar conectado ao DOM e expor os métodos não basta: o YouTube pode manter
 	// players auxiliares/miniplayer enquanto outro elemento passa a ser o principal.
 	function isCurrentPlayerReference(player) {
 		if (!isUsablePlayer(player)) return false;
-		const fullscreenElement = document.fullscreenElement;
-		const fullscreenPlayer = fullscreenElement instanceof Element
-			? fullscreenElement.closest(PLAYER_SELECTOR)
-			: null;
+		const fullscreenPlayer = findFullscreenPlayer();
 		if (fullscreenPlayer) return player === fullscreenPlayer;
-		const classFullscreenPlayer = document.querySelector(`${PLAYER_SELECTOR}.ytp-fullscreen`);
-		if (classFullscreenPlayer) return player === classFullscreenPlayer;
-		const primaryPlayer = document.querySelector('#movie_player');
-		if (isUsablePlayer(primaryPlayer)) return player === primaryPlayer;
+		const primaryPlayer = findPrimaryPlayer();
+		if (primaryPlayer) return player === primaryPlayer;
 		return true;
 	}
 
-	// O player é reutilizado entre sincronizações; eventos de navegação/tela cheia
-	// invalidam o cache, e sua relevância é revalidada antes de cada reutilização.
+	// Prioridade: tela cheia > #movie_player > visível tocando > visível > qualquer player utilizável.
+	// O cache é invalidado por eventos de navegação/tela cheia e revalidado antes de cada reutilização.
 	function getCurrentPlayer(forceRefresh = false) {
 		if (!forceRefresh && isCurrentPlayerReference(cachedCurrentPlayer)) return cachedCurrentPlayer;
+
+		const preferredPlayer = findFullscreenPlayer() || findPrimaryPlayer();
+		if (preferredPlayer) {
+			cachedCurrentPlayer = preferredPlayer;
+			return cachedCurrentPlayer;
+		}
 
 		let fallbackPlayer = null;
 		let visiblePlayer = null;
 		let visiblePlayingPlayer = null;
-		let fullscreenPlayer = null;
-		const primaryCandidate = document.querySelector('#movie_player');
-		const primaryPlayer = isUsablePlayer(primaryCandidate) ? primaryCandidate : null;
 		for (const player of document.querySelectorAll(PLAYER_SELECTOR)) {
 			if (!isUsablePlayer(player)) continue;
 			fallbackPlayer ||= player;
-			if (isPlayerFullscreen(player)) {
-				fullscreenPlayer = player;
-				break;
-			}
 			const rect = player.getBoundingClientRect();
 			if (rect.width <= 0 || rect.height <= 0) continue;
 			visiblePlayer ||= player;
 			const video = player.querySelector('video');
-			if (video && video.readyState > 0 && !video.paused) {
+			if (!visiblePlayingPlayer && video && video.readyState > 0 && !video.paused) {
 				visiblePlayingPlayer = player;
-				break;
 			}
 		}
-		cachedCurrentPlayer = fullscreenPlayer || primaryPlayer || visiblePlayingPlayer || visiblePlayer || fallbackPlayer;
+		cachedCurrentPlayer = visiblePlayingPlayer || visiblePlayer || fallbackPlayer;
 		return cachedCurrentPlayer;
 	}
 
+	function getEventPath(event) {
+		return typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+	}
+
+	function getEventTargetElement(event) {
+		return getEventPath(event).find(node => node instanceof Element) || null;
+	}
+
+	function getPlayer(target) {
+		if (!(target instanceof Element)) return null;
+		const player = target.closest(PLAYER_SELECTOR);
+		return isUsablePlayer(player) ? player : null;
+	}
+
+	// Resolve o player pela origem real do evento; não captura scroll da página fora do vídeo.
+	function getPlayerFromEvent(event) {
+		for (const node of getEventPath(event)) {
+			const player = getPlayer(node);
+			if (player) return player;
+		}
+		return null;
+	}
+
+	function isFromSettingsUi(event) {
+		const target = getEventTargetElement(event);
+		return Boolean(target && target.closest(SETTINGS_UI_SELECTOR));
+	}
+
+	// === GRADE DE THUMBNAILS EM TELA CHEIA ("MAIS VÍDEOS") ===
 	function isThumbsShelfInViewport(el, player, ancestorVisibility) {
 		if (!el || !el.isConnected) return false;
 		// O resultado de cada ancestral é reutilizado entre cartões da mesma grade,
@@ -231,31 +304,40 @@
 		return fullscreenThumbsState === THUMBS_STATE.OPENING && hasGridState;
 	}
 
-	function getMoreVideosButton(el) {
-		if (!(el instanceof Element)) return null;
-		const btn = el.closest('button, [role="button"], .ytp-fullscreen-grid-expand-button');
-		if (!btn) return null;
-		const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ` +
-			`${btn.getAttribute('data-title-no-tooltip') || ''} ${btn.className || ''} ${btn.textContent || ''}`.toLowerCase();
-		const matchesLabel = label.includes('mais vídeos') || label.includes('more videos') ||
-			label.includes('fullscreen-grid') || btn.classList.contains('ytp-fullscreen-grid-expand-button');
-		const isGridControl = Boolean(btn.closest('.ytp-fullscreen-grid-header, [class*="fullscreen-grid"]'));
-		return matchesLabel || isGridControl ? btn : null;
+	// Rótulo acessível do controle (sem textContent, que pode conter títulos de vídeos).
+	function getControlLabel(btn) {
+		return `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ` +
+			`${btn.getAttribute('data-title-no-tooltip') || ''}`;
 	}
 
+	// Somente o botão de expansão conhecido ou um controle rotulado como "mais vídeos".
+	// Botões genéricos da grade (fechar, cartões) não contam como alternância.
+	function getMoreVideosButton(el) {
+		if (!(el instanceof Element)) return null;
+		const btn = el.closest(`button, [role="button"], ${MORE_VIDEOS_BUTTON_SELECTOR}`);
+		if (!btn || btn.closest(THUMB_CARD_SELECTOR)) return null;
+		if (btn.matches(MORE_VIDEOS_BUTTON_SELECTOR)) return btn;
+		const label = `${getControlLabel(btn)} ${btn.textContent || ''}`.toLowerCase();
+		return MORE_VIDEOS_LABELS.some(text => label.includes(text)) ? btn : null;
+	}
+
+	// Botão de fechar/minimizar dentro da grade, identificado por rótulo acessível ou classe,
+	// sempre com limite de palavra para evitar coincidências parciais ("closet", "hideout").
 	function isDismissThumbsButton(el) {
 		if (!(el instanceof Element)) return false;
 		const btn = el.closest('button, [role="button"]');
-		if (!btn) return false;
-		const gridContext = btn.closest(THUMB_GRID_SELECTOR);
-		if (!gridContext) return false;
-		const text = (`${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ` +
-			`${btn.getAttribute('data-title-no-tooltip') || ''} ${btn.textContent || ''} ${btn.className || ''}`).toLowerCase();
-		const dismissLabel = /minimizar|minimize|fechar|close|ocultar|hide|recolher|collapse|remover|remove/.test(text);
-		const dismissClass = /(?:^|[-_ ])(?:close|dismiss|collapse|minimize)(?:$|[-_ ])/i.test(String(btn.className || ''));
-		const knownGridToggle = btn.matches('.ytp-fullscreen-grid-expand-button') &&
-			btn.getAttribute('aria-expanded') === 'false';
-		return dismissLabel || dismissClass || knownGridToggle;
+		if (!btn || !btn.closest(THUMB_GRID_SELECTOR) || btn.closest(THUMB_CARD_SELECTOR)) return false;
+		return DISMISS_LABEL_PATTERN.test(getControlLabel(btn)) ||
+			DISMISS_CLASS_PATTERN.test(String(btn.className || ''));
+	}
+
+	function isThumbsOpeningTimedOut(now = Date.now()) {
+		return Boolean(fullscreenThumbsActivatedAt) && now - fullscreenThumbsActivatedAt > THUMBS_OPEN_TIMEOUT_MS;
+	}
+
+	function markFullscreenThumbsActive() {
+		fullscreenThumbsState = THUMBS_STATE.ACTIVE;
+		fullscreenThumbsActivatedAt = 0;
 	}
 
 	function resetFullscreenThumbsMode() {
@@ -274,6 +356,19 @@
 			fullscreenThumbsObserver = null;
 			fullscreenThumbsObservedPlayer = null;
 		}
+	}
+
+	// Executa o callback no próximo quadro, depois de o YouTube atualizar o DOM,
+	// somente se o player atual continuar em tela cheia.
+	function withFullscreenPlayerNextFrame(callback) {
+		requestAnimationFrame(() => {
+			const currentPlayer = getCurrentPlayer(true);
+			if (!isPlayerFullscreen(currentPlayer)) {
+				resetFullscreenThumbsMode();
+				return;
+			}
+			callback(currentPlayer);
+		});
 	}
 
 	// Agrupa eventos em uma única atualização pendente. Diferentemente de um debounce
@@ -304,10 +399,8 @@
 		// A existência da grade não ativa o modo: a ativação continua explícita (botão ou tecla V).
 		if (fullscreenThumbsState === THUMBS_STATE.VOLUME) return;
 		if (hasAnyVisibleThumbsShelf(player)) {
-			fullscreenThumbsState = THUMBS_STATE.ACTIVE;
-			fullscreenThumbsActivatedAt = 0;
-		} else if (fullscreenThumbsState === THUMBS_STATE.ACTIVE ||
-			(fullscreenThumbsActivatedAt && Date.now() - fullscreenThumbsActivatedAt > THUMBS_OPEN_TIMEOUT_MS)) {
+			markFullscreenThumbsActive();
+		} else if (fullscreenThumbsState === THUMBS_STATE.ACTIVE || isThumbsOpeningTimedOut()) {
 			// Evita deixar o scroll preso no modo nativo se o YouTube não abrir a grade.
 			resetFullscreenThumbsMode();
 		}
@@ -336,13 +429,15 @@
 
 		// Um ancestral genérico pode ocultar a grade ou mudar de estado por classe
 		// sem possuir ele próprio um seletor específico do fullscreen-grid.
-		if (record.attributeName === 'class' || record.attributeName === 'style' ||
-			record.attributeName === 'aria-hidden' || record.attributeName === 'hidden') {
+		if (record.attributeName === 'class' || record.attributeName === 'aria-hidden' ||
+			record.attributeName === 'hidden') {
 			return Boolean(target.querySelector(THUMB_CARD_SELECTOR));
 		}
 		return false;
 	}
 
+	// 'style' fica de fora do filtro: a barra de progresso altera estilos a cada quadro.
+	// Ocultações por estilo são detectadas pelos eventos de clique/scroll e pela checagem periódica.
 	function observeFullscreenThumbs(player) {
 		if (!player || fullscreenThumbsState === THUMBS_STATE.VOLUME) return;
 		if (fullscreenThumbsObserver && fullscreenThumbsObservedPlayer === player) return;
@@ -358,7 +453,7 @@
 			subtree: true,
 			childList: true,
 			attributes: true,
-			attributeFilter: ['class', 'style', 'aria-expanded', 'aria-hidden', 'hidden']
+			attributeFilter: ['class', 'aria-expanded', 'aria-hidden', 'hidden']
 		});
 	}
 
@@ -367,15 +462,10 @@
 		fullscreenThumbsState = THUMBS_STATE.OPENING;
 		fullscreenThumbsActivatedAt = Date.now();
 		observeFullscreenThumbs(player);
-		requestAnimationFrame(() => {
-			const currentPlayer = getCurrentPlayer(true);
-			if (fullscreenThumbsState === THUMBS_STATE.VOLUME || !isPlayerFullscreen(currentPlayer)) {
-				resetFullscreenThumbsMode();
-				return;
-			}
+		withFullscreenPlayerNextFrame(currentPlayer => {
+			if (fullscreenThumbsState === THUMBS_STATE.VOLUME) return;
 			if (hasAnyVisibleThumbsShelf(currentPlayer)) {
-				fullscreenThumbsState = THUMBS_STATE.ACTIVE;
-				fullscreenThumbsActivatedAt = 0;
+				markFullscreenThumbsActive();
 				observeFullscreenThumbs(currentPlayer);
 			}
 		});
@@ -383,6 +473,7 @@
 
 	function handleFullscreenChange() {
 		invalidateCurrentPlayerCache();
+		resetWheelAccumulator();
 		const player = getCurrentPlayer(true);
 		if (!isPlayerFullscreen(player)) {
 			resetFullscreenThumbsMode();
@@ -392,32 +483,28 @@
 		}
 	}
 
-	function getEventTargetElement(event) {
-		const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
-		return path.find(node => node instanceof Element) || null;
-	}
-
+	// O fechamento explícito é avaliado antes da alternância: assim o botão de fechar
+	// da grade nunca é tratado como "mostrar mais vídeos".
 	function handleDocumentClick(event) {
 		const target = getEventTargetElement(event);
 		if (!(target instanceof Element)) return;
 		const player = getPlayerFromEvent(event) || getCurrentPlayer(true);
 		if (!isPlayerFullscreen(player)) return;
 
+		if (isDismissThumbsButton(target)) {
+			if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) resetFullscreenThumbsMode();
+			return;
+		}
+
 		const toggleButton = getMoreVideosButton(target);
 		if (toggleButton) {
 			// O clique é capturado antes de o YouTube atualizar aria-expanded.
 			const wasActive = fullscreenThumbsState !== THUMBS_STATE.VOLUME;
-			requestAnimationFrame(() => {
-				const currentPlayer = getCurrentPlayer(true);
-				if (!isPlayerFullscreen(currentPlayer)) {
-					resetFullscreenThumbsMode();
-					return;
-				}
+			withFullscreenPlayerNextFrame(currentPlayer => {
 				const expanded = toggleButton.isConnected ? toggleButton.getAttribute('aria-expanded') : null;
-				const shelfVisible = hasAnyVisibleThumbsShelf(currentPlayer);
 				if (expanded === 'false') {
 					resetFullscreenThumbsMode();
-				} else if (expanded === 'true' || shelfVisible) {
+				} else if (expanded === 'true' || hasAnyVisibleThumbsShelf(currentPlayer)) {
 					activateFullscreenThumbsMode(currentPlayer);
 				} else if (wasActive) {
 					resetFullscreenThumbsMode();
@@ -428,22 +515,15 @@
 			return;
 		}
 
-		if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) {
-			requestAnimationFrame(() => {
-				const currentPlayer = getCurrentPlayer(true);
-				if (!isPlayerFullscreen(currentPlayer)) {
-					resetFullscreenThumbsMode();
-					return;
-				}
-				if (isDismissThumbsButton(target) ||
-					(fullscreenThumbsState === THUMBS_STATE.ACTIVE && !hasAnyVisibleThumbsShelf(currentPlayer))) {
-					resetFullscreenThumbsMode();
-				}
+		if (fullscreenThumbsState === THUMBS_STATE.ACTIVE) {
+			withFullscreenPlayerNextFrame(currentPlayer => {
+				if (!hasAnyVisibleThumbsShelf(currentPlayer)) resetFullscreenThumbsMode();
 			});
 		}
 	}
 
 	function handleFullscreenThumbsShortcut(event) {
+		if (isFromSettingsUi(event)) return;
 		if (event.key === 'Escape' && fullscreenThumbsState !== THUMBS_STATE.VOLUME) {
 			resetFullscreenThumbsMode();
 			return;
@@ -461,7 +541,10 @@
 		scheduleFullscreenThumbsSync(THUMBS_EXIT_CHECK_DELAY_MS);
 	}
 
-	function shouldAllowFullscreenThumbsScroll(player) {
+	// Decide se o evento wheel pertence à navegação nativa das thumbnails.
+	// Efeito colateral intencional: encerra o modo quando o player saiu da tela cheia
+	// ou quando a grade não abriu dentro do tempo limite.
+	function resolveThumbsWheelMode(player) {
 		if (!isPlayerFullscreen(player)) {
 			resetFullscreenThumbsMode();
 			return false;
@@ -470,23 +553,19 @@
 
 		// No estado ACTIVE, a observação e o scroll mantêm a visibilidade sincronizada;
 		// não é necessário recalcular estilos e retângulos em cada evento wheel.
-		if (fullscreenThumbsState === THUMBS_STATE.ACTIVE) {
-			scheduleFullscreenThumbsSync(THUMBS_EXIT_CHECK_DELAY_MS);
-			return true;
-		}
-
-		if (hasAnyVisibleThumbsShelf(player)) {
-			fullscreenThumbsState = THUMBS_STATE.ACTIVE;
-			fullscreenThumbsActivatedAt = 0;
-		} else if (fullscreenThumbsActivatedAt && Date.now() - fullscreenThumbsActivatedAt > THUMBS_OPEN_TIMEOUT_MS) {
-			resetFullscreenThumbsMode();
-			return false;
+		if (fullscreenThumbsState !== THUMBS_STATE.ACTIVE) {
+			if (hasAnyVisibleThumbsShelf(player)) {
+				markFullscreenThumbsActive();
+			} else if (isThumbsOpeningTimedOut()) {
+				resetFullscreenThumbsMode();
+				return false;
+			}
 		}
 		scheduleFullscreenThumbsSync(THUMBS_EXIT_CHECK_DELAY_MS);
 		return true;
 	}
 
-	// === DOM HELPERS (TRUSTED TYPES SAFE) ===
+	// === UTILITÁRIOS DE DOM (COMPATÍVEIS COM TRUSTED TYPES) ===
 	function createEl(tag, props = {}, children = []) {
 		const el = document.createElement(tag);
 		for (const [key, value] of Object.entries(props)) {
@@ -507,6 +586,27 @@
 			}
 		}
 		return el;
+	}
+
+	// Aplica estilos com prioridade, sem concatenar cssText.
+	function setImportantStyles(element, styles) {
+		for (const [property, value] of Object.entries(styles)) {
+			element.style.setProperty(property, String(value), 'important');
+		}
+	}
+
+	function focusElement(element) {
+		if (!element?.isConnected || typeof element.focus !== 'function') return;
+		try {
+			element.focus({ preventScroll: true });
+		} catch {
+			element.focus();
+		}
+	}
+
+	// Em tela cheia, somente descendentes do elemento em fullscreen ficam visíveis.
+	function getSettingsMountRoot() {
+		return document.fullscreenElement || document.body || document.documentElement;
 	}
 
 	const SETTINGS_CSS = `
@@ -702,24 +802,266 @@
 		}
 	`;
 
-	// === SETTINGS INTERFACE ===
-	// Mantém cada configuração derivada de SETTING_SPECS e usa um editor numérico
-	// flutuante isolado para evitar atalhos do YouTube sem perder o tema do modal.
+	// === INTERFACE DE CONFIGURAÇÕES ===
+	function applySettingsStylesheet(shadow) {
+		if (typeof CSSStyleSheet !== 'undefined' && 'adoptedStyleSheets' in shadow) {
+			try {
+				const sheet = new CSSStyleSheet();
+				sheet.replaceSync(SETTINGS_CSS);
+				shadow.adoptedStyleSheets = [sheet];
+				return;
+			} catch {
+				// Recorre a um <style> comum abaixo.
+			}
+		}
+		shadow.appendChild(createEl('style', { textContent: SETTINGS_CSS }));
+	}
+
+	// Editor numérico flutuante. Fica fora do Shadow DOM para que o YouTube não interprete
+	// os dígitos como atalhos; um invólucro isolado reproduz o tema do modal, alinha o campo
+	// pela borda direita do valor e mantém a unidade visível.
+	function openInlineNumberEditor({ shadow, valueEl, settingKey, label, getCurrent, onCommit, mountRoot, onClose }) {
+		const spec = SETTING_SPECS[settingKey];
+		const current = normalizeSettingValue(settingKey, getCurrent());
+		const rect = valueEl.getBoundingClientRect();
+		const panel = valueEl.closest('.panel');
+		const panelStyle = window.getComputedStyle(panel || valueEl);
+		const valueStyle = window.getComputedStyle(valueEl);
+		const accent = panelStyle.getPropertyValue('--accent').trim() || '#2563eb';
+		const secondary = panelStyle.getPropertyValue('--btn-secondary').trim() || '#e5e7eb';
+		const textColor = panelStyle.color || '#18181b';
+		const mutedColor = panelStyle.getPropertyValue('--muted').trim() || textColor;
+		const fontFamily = panelStyle.fontFamily || 'system-ui, sans-serif';
+		const fontSize = Math.max(12, parseFloat(valueStyle.fontSize) || 13);
+		const digitWidth = Math.max(34, String(spec.max).length * 9 + 4);
+		const unitWidth = Math.ceil(spec.unit.length * fontSize * 0.52);
+		const editorWidth = Math.max(56, Math.min(112, digitWidth + unitWidth + 20));
+		const editorHeight = Math.max(26, Math.ceil(rect.height + 6));
+		const editorLeft = Math.max(4, Math.min(window.innerWidth - editorWidth - 4, rect.right - editorWidth));
+		const editorTop = Math.max(4, Math.min(
+			window.innerHeight - editorHeight - 4,
+			rect.top + (rect.height - editorHeight) / 2
+		));
+
+		const editor = createEl('div', {
+			role: 'group',
+			'aria-label': `Editar ${label}`,
+			[SETTINGS_EDITOR_ATTRIBUTE]: '1'
+		});
+		setImportantStyles(editor, {
+			all: 'initial', position: 'fixed', top: `${Math.round(editorTop)}px`,
+			left: `${Math.round(editorLeft)}px`, width: `${Math.round(editorWidth)}px`,
+			height: `${Math.round(editorHeight)}px`, 'box-sizing': 'border-box',
+			display: 'flex', 'align-items': 'center', gap: '3px', padding: '2px 6px',
+			margin: '0', background: secondary, border: `1px solid ${accent}`,
+			'border-radius': '7px', 'box-shadow': '0 2px 10px rgba(0,0,0,.22)',
+			'font-family': fontFamily, 'font-size': `${fontSize}px`, 'font-weight': '700',
+			'line-height': '1', color: textColor, 'z-index': '2147483647',
+			'pointer-events': 'auto'
+		});
+
+		const input = createEl('input', {
+			type: 'text',
+			inputmode: 'numeric',
+			pattern: '[0-9]*',
+			autocomplete: 'off',
+			spellcheck: 'false',
+			maxlength: String(String(spec.max).length),
+			value: String(current),
+			'aria-label': `Digite o valor de ${label}`
+		});
+		setImportantStyles(input, {
+			all: 'initial', display: 'block', flex: '1 1 auto', 'min-width': '0',
+			width: '100%', height: '100%', 'box-sizing': 'border-box', padding: '0',
+			margin: '0', border: '0', outline: 'none', background: 'transparent',
+			'font-family': fontFamily, 'font-size': `${fontSize}px`, 'font-weight': '700',
+			'font-variant-numeric': 'tabular-nums', 'line-height': '1',
+			'text-align': 'right', color: textColor, 'caret-color': accent,
+			'user-select': 'text'
+		});
+
+		const unitEl = createEl('span', { textContent: spec.unit, 'aria-hidden': 'true' });
+		setImportantStyles(unitEl, {
+			all: 'initial', display: 'block', flex: '0 0 auto',
+			'font-family': fontFamily, 'font-size': `${fontSize}px`,
+			'font-weight': '700', 'line-height': '1', color: mutedColor,
+			'white-space': 'pre'
+		});
+
+		editor.append(input, unitEl);
+		valueEl.style.visibility = 'hidden';
+		mountRoot.appendChild(editor);
+
+		let open = true;
+		// A posição é fixa; ao redimensionar a janela o editor é confirmado e fechado.
+		const onResize = () => finish(true);
+
+		function finish(commit) {
+			if (!open) return;
+			open = false;
+			window.removeEventListener('resize', onResize);
+			if (activeInlineEditor?.input === input) activeInlineEditor = null;
+			if (commit) {
+				const digits = input.value.replace(/\D/g, '');
+				if (digits.length) onCommit(normalizeSettingValue(settingKey, digits));
+			}
+			editor.remove();
+			valueEl.style.visibility = '';
+			onClose();
+		}
+
+		input.addEventListener('input', () => {
+			const digits = input.value.replace(/\D/g, '');
+			if (input.value !== digits) input.value = digits;
+		});
+		input.addEventListener('keydown', event => {
+			if (event.key === 'Enter' || event.key === 'Escape') {
+				event.preventDefault();
+				event.stopPropagation();
+				finish(event.key === 'Enter');
+				focusElement(valueEl);
+				return;
+			}
+			if (event.key !== 'Tab') event.stopPropagation();
+		});
+		input.addEventListener('blur', () => finish(true));
+		window.addEventListener('resize', onResize);
+		activeInlineEditor = { input, finish, shadow, valueEl };
+		focusElement(input);
+		input.select();
+	}
+
+	// Valor clicável ao lado do rótulo; abre o editor numérico por clique, Enter ou Espaço.
+	function createEditableValue({ shadow, labelContainer, settingKey, label, getCurrent, onCommit, getMountRoot }) {
+		const valueEl = createEl('span', {
+			className: 'value',
+			role: 'button',
+			tabindex: '0',
+			'aria-label': `Editar ${label}`,
+			title: 'Clique ou pressione Enter para digitar'
+		});
+		labelContainer.appendChild(valueEl);
+
+		let editing = false;
+		function startEditing(event) {
+			event.stopPropagation();
+			if (editing) return;
+			if (activeInlineEditor) activeInlineEditor.finish(false);
+			editing = true;
+			openInlineNumberEditor({
+				shadow, valueEl, settingKey, label, getCurrent, onCommit,
+				mountRoot: getMountRoot(),
+				onClose: () => { editing = false; }
+			});
+		}
+
+		valueEl.addEventListener('click', startEditing);
+		valueEl.addEventListener('keydown', event => {
+			if (event.key === 'Enter' || event.key === ' ') {
+				event.preventDefault();
+				startEditing(event);
+			}
+		});
+
+		return {
+			setText(text) {
+				valueEl.textContent = text;
+			}
+		};
+	}
+
+	// Fábrica única para sliders e seus respectivos valores editáveis.
+	function createRangeSettingControl({ shadow, key, label, description, getMountRoot }) {
+		const spec = SETTING_SPECS[key];
+		const inputId = `${SETTINGS_ID}-${key}`;
+		const labelEl = createEl('div', { className: 'label' }, [
+			createEl('label', { for: inputId, textContent: label })
+		]);
+		const inputEl = createEl('input', {
+			id: inputId,
+			type: 'range',
+			min: String(spec.min),
+			max: String(spec.max),
+			step: String(spec.step)
+		});
+		const display = createEditableValue({
+			shadow,
+			labelContainer: labelEl,
+			settingKey: key,
+			label,
+			getMountRoot,
+			getCurrent: () => inputEl.value,
+			onCommit: value => {
+				inputEl.value = String(value);
+				refreshDisplay();
+			}
+		});
+
+		function refreshDisplay() {
+			display.setText(`${inputEl.value}${spec.unit}`);
+		}
+
+		inputEl.addEventListener('input', refreshDisplay);
+		const children = [labelEl, inputEl];
+		if (description) {
+			children.push(createEl('div', { className: 'description', textContent: description }));
+		}
+		const groupEl = createEl('div', { className: 'group' }, children);
+
+		return {
+			groupEl,
+			inputEl,
+			getValue: () => normalizeSettingValue(key, inputEl.value),
+			setValue(value) {
+				inputEl.value = String(normalizeSettingValue(key, value));
+				refreshDisplay();
+			}
+		};
+	}
+
+	function getFocusableElements(shadow) {
+		return [...shadow.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex="0"]')]
+			.filter(element => !element.closest('.hidden'));
+	}
+
+	// Mantém o Tab dentro do modal, inclusive quando o foco está no editor numérico externo.
+	function handleSettingsTab(event, shadow) {
+		const focusable = getFocusableElements(shadow);
+		if (!focusable.length) return;
+		const inlineEditor = activeInlineEditor?.shadow === shadow ? activeInlineEditor : null;
+		if (inlineEditor && document.activeElement === inlineEditor.input) {
+			const originIndex = focusable.indexOf(inlineEditor.valueEl);
+			const baseIndex = originIndex >= 0 ? originIndex : 0;
+			const nextIndex = (baseIndex + (event.shiftKey ? -1 : 1) + focusable.length) % focusable.length;
+			event.preventDefault();
+			inlineEditor.finish(true);
+			focusElement(focusable[nextIndex]);
+			return;
+		}
+
+		const currentIndex = focusable.indexOf(shadow.activeElement);
+		if (currentIndex < 0) {
+			event.preventDefault();
+			focusElement(event.shiftKey ? focusable[focusable.length - 1] : focusable[0]);
+		} else if (event.shiftKey && currentIndex === 0) {
+			event.preventDefault();
+			focusElement(focusable[focusable.length - 1]);
+		} else if (!event.shiftKey && currentIndex === focusable.length - 1) {
+			event.preventDefault();
+			focusElement(focusable[0]);
+		}
+	}
+
 	function openSettings() {
 		try {
 			// Fecha montagens anteriores (inclusive de outra instância do userscript) e recria uma única janela.
 			document.dispatchEvent(new Event(SETTINGS_CLOSE_EVENT));
-			document.querySelectorAll(`#${SETTINGS_ID}`).forEach(host => host.remove());
+			document.querySelectorAll(`#${SETTINGS_ID}`).forEach(existing => existing.remove());
 
-			const mountRoot = document.body || document.documentElement;
+			const mountRoot = getSettingsMountRoot();
 			if (!mountRoot) return;
 
 			const host = createEl('div', { id: SETTINGS_ID });
-			function setImportantStyles(element, styles) {
-				for (const [property, value] of Object.entries(styles)) {
-					element.style.setProperty(property, String(value), 'important');
-				}
-			}
 			setImportantStyles(host, {
 				all: 'initial', position: 'fixed', inset: '0', display: 'block',
 				width: '100vw', height: '100vh', margin: '0', padding: '0',
@@ -729,230 +1071,21 @@
 			mountRoot.appendChild(host);
 
 			const shadow = host.attachShadow({ mode: 'closed' });
-
-			let appliedAdoptedSheet = false;
-			if (typeof CSSStyleSheet !== 'undefined' && 'adoptedStyleSheets' in shadow) {
-				try {
-					const sheet = new CSSStyleSheet();
-					sheet.replaceSync(SETTINGS_CSS);
-					shadow.adoptedStyleSheets = [sheet];
-					appliedAdoptedSheet = true;
-				} catch {
-					appliedAdoptedSheet = false;
-				}
-			}
-			if (!appliedAdoptedSheet) {
-				const styleEl = createEl('style', { textContent: SETTINGS_CSS });
-				shadow.appendChild(styleEl);
-			}
+			applySettingsStylesheet(shadow);
+			// O editor numérico é anexado ao mesmo contêiner do modal (necessário em tela cheia).
+			const getMountRoot = () => host.parentNode || getSettingsMountRoot();
 
 			const statusEl = createEl('div', {
 				className: 'status',
 				role: 'status',
 				'aria-live': 'polite'
 			});
-
-			function setStatus(message = '') {
+			const setStatus = (message = '') => {
 				statusEl.textContent = message;
-			}
-
-			function makeEditableValue({ labelContainer, settingKey, label, getCurrent, onCommit }) {
-				const spec = SETTING_SPECS[settingKey];
-				const valueEl = createEl('span', {
-					className: 'value',
-					role: 'button',
-					tabindex: '0',
-					'aria-label': `Editar ${label}`,
-					title: 'Clique ou pressione Enter para digitar'
-				});
-				labelContainer.appendChild(valueEl);
-
-				let editing = false;
-
-				function startEditing(event) {
-					event.stopPropagation();
-					if (editing) return;
-					if (activeInlineEditor) activeInlineEditor.finish(false);
-					editing = true;
-
-					const current = normalizeSettingValue(settingKey, getCurrent());
-					const rect = valueEl.getBoundingClientRect();
-					const panel = valueEl.closest('.panel');
-					const panelStyle = panel ? window.getComputedStyle(panel) : window.getComputedStyle(valueEl);
-					const valueStyle = window.getComputedStyle(valueEl);
-					const accent = panelStyle.getPropertyValue('--accent').trim() || '#2563eb';
-					const secondary = panelStyle.getPropertyValue('--btn-secondary').trim() || '#e5e7eb';
-					const textColor = panelStyle.color || '#18181b';
-					const mutedColor = panelStyle.getPropertyValue('--muted').trim() || textColor;
-					const fontFamily = panelStyle.fontFamily || 'system-ui, sans-serif';
-					const fontSize = Math.max(12, parseFloat(valueStyle.fontSize) || 13);
-					const digitWidth = Math.max(34, String(spec.max).length * 9 + 4);
-					const unitWidth = Math.ceil(spec.unit.length * fontSize * 0.52);
-					const editorWidth = Math.max(56, Math.min(112, digitWidth + unitWidth + 20));
-					const editorHeight = Math.max(26, Math.ceil(rect.height + 6));
-					const editorLeft = Math.max(4, Math.min(
-						window.innerWidth - editorWidth - 4,
-						rect.right - editorWidth
-					));
-					const editorTop = Math.max(4, Math.min(
-						window.innerHeight - editorHeight - 4,
-						rect.top + (rect.height - editorHeight) / 2
-					));
-
-					// O editor fica fora do Shadow DOM para que o YouTube não interprete
-					// os dígitos como atalhos. Um invólucro isolado reproduz o tema do modal,
-					// alinha o campo pela borda direita do valor e mantém a unidade visível.
-					const editor = createEl('div', { role: 'group', 'aria-label': `Editar ${label}` });
-					setImportantStyles(editor, {
-						all: 'initial', position: 'fixed', top: `${Math.round(editorTop)}px`,
-						left: `${Math.round(editorLeft)}px`, width: `${Math.round(editorWidth)}px`,
-						height: `${Math.round(editorHeight)}px`, 'box-sizing': 'border-box',
-						display: 'flex', 'align-items': 'center', gap: '3px', padding: '2px 6px',
-						margin: '0', background: secondary, border: `1px solid ${accent}`,
-						'border-radius': '7px', 'box-shadow': '0 2px 10px rgba(0,0,0,.22)',
-						'font-family': fontFamily, 'font-size': `${fontSize}px`, 'font-weight': '700',
-						'line-height': '1', color: textColor, 'z-index': '2147483647',
-						'pointer-events': 'auto'
-					});
-
-					const input = createEl('input', {
-						type: 'text',
-						inputmode: 'numeric',
-						pattern: '[0-9]*',
-						autocomplete: 'off',
-						spellcheck: 'false',
-						maxlength: String(String(spec.max).length),
-						value: String(current),
-						'aria-label': `Digite o valor de ${label}`
-					});
-					setImportantStyles(input, {
-						all: 'initial', display: 'block', flex: '1 1 auto', 'min-width': '0',
-						width: '100%', height: '100%', 'box-sizing': 'border-box', padding: '0',
-						margin: '0', border: '0', outline: 'none', background: 'transparent',
-						'font-family': fontFamily, 'font-size': `${fontSize}px`, 'font-weight': '700',
-						'font-variant-numeric': 'tabular-nums', 'line-height': '1',
-						'text-align': 'right', color: textColor, 'caret-color': accent,
-						'user-select': 'text'
-					});
-
-					const unitEl = createEl('span', { textContent: spec.unit, 'aria-hidden': 'true' });
-					setImportantStyles(unitEl, {
-						all: 'initial', display: 'block', flex: '0 0 auto',
-						'font-family': fontFamily, 'font-size': `${fontSize}px`,
-						'font-weight': '700', 'line-height': '1', color: mutedColor,
-						'white-space': 'pre'
-					});
-
-					editor.append(input, unitEl);
-					valueEl.style.visibility = 'hidden';
-					(document.body || document.documentElement).appendChild(editor);
-
-					function finish(commit) {
-						if (!editing) return;
-						editing = false;
-						if (activeInlineEditor?.input === input) activeInlineEditor = null;
-						if (commit) {
-							const digits = input.value.replace(/\D/g, '');
-							if (digits.length) onCommit(normalizeSettingValue(settingKey, digits));
-						}
-						editor.remove();
-						valueEl.style.visibility = '';
-					}
-
-					input.addEventListener('input', () => {
-						const digits = input.value.replace(/\D/g, '');
-						if (input.value !== digits) input.value = digits;
-					});
-					input.addEventListener('keydown', event => {
-						if (event.key === 'Enter') {
-							event.preventDefault();
-							event.stopPropagation();
-							finish(true);
-							focusElement(valueEl);
-							return;
-						}
-						if (event.key === 'Escape') {
-							event.preventDefault();
-							event.stopPropagation();
-							finish(false);
-							focusElement(valueEl);
-							return;
-						}
-						if (event.key !== 'Tab') event.stopPropagation();
-					});
-					input.addEventListener('blur', () => finish(true));
-					activeInlineEditor = { input, finish, shadow, valueEl };
-					try {
-						input.focus({ preventScroll: true });
-					} catch {
-						input.focus();
-					}
-					input.select();
-				}
-
-				valueEl.addEventListener('click', startEditing);
-				valueEl.addEventListener('keydown', event => {
-					if (event.key === 'Enter' || event.key === ' ') {
-						event.preventDefault();
-						startEditing(event);
-					}
-				});
-
-				return {
-					setText(text) {
-						valueEl.textContent = text;
-					}
-				};
-			}
-
-			// Fábrica única para sliders e seus respectivos valores editáveis.
-			function createRangeSettingControl({ key, label, description }) {
-				const spec = SETTING_SPECS[key];
-				const inputId = `${SETTINGS_ID}-${key}`;
-				const labelEl = createEl('div', { className: 'label' }, [
-					createEl('label', { for: inputId, textContent: label })
-				]);
-				const inputEl = createEl('input', {
-					id: inputId,
-					type: 'range',
-					min: String(spec.min),
-					max: String(spec.max),
-					step: String(spec.step)
-				});
-				const display = makeEditableValue({
-					labelContainer: labelEl,
-					settingKey: key,
-					label,
-					getCurrent: () => inputEl.value,
-					onCommit: value => {
-						inputEl.value = String(value);
-						refreshDisplay();
-					}
-				});
-
-				function refreshDisplay() {
-					display.setText(`${inputEl.value}${spec.unit}`);
-				}
-
-				inputEl.addEventListener('input', refreshDisplay);
-				const children = [labelEl, inputEl];
-				if (description) {
-					children.push(createEl('div', { className: 'description', textContent: description }));
-				}
-				const groupEl = createEl('div', { className: 'group' }, children);
-
-				return {
-					groupEl,
-					inputEl,
-					getValue: () => normalizeSettingValue(key, inputEl.value),
-					setValue(value) {
-						inputEl.value = String(normalizeSettingValue(key, value));
-						refreshDisplay();
-					}
-				};
-			}
+			};
 
 			const stepControl = createRangeSettingControl({
+				shadow, getMountRoot,
 				key: 'volumeStep',
 				label: 'Incremento por rolagem',
 				description: 'Percentual de alteração a cada movimento do scroll.'
@@ -963,23 +1096,26 @@
 				'aria-describedby': `${SETTINGS_ID}-enable-default-volume-description`
 			});
 			const defaultVolumeControl = createRangeSettingControl({
+				shadow, getMountRoot,
 				key: 'defaultVolume',
 				label: 'Volume padrão'
 			});
 			const durationControl = createRangeSettingControl({
+				shadow, getMountRoot,
 				key: 'overlayDuration',
 				label: 'Duração do indicador',
 				description: 'Tempo de exibição do percentual na tela.'
 			});
 			const fontSizeControl = createRangeSettingControl({
+				shadow, getMountRoot,
 				key: 'overlayFontSize',
 				label: 'Tamanho do indicador',
 				description: 'Tamanho do valor de volume exibido na tela.'
 			});
 			const defaultGroup = defaultVolumeControl.groupEl;
-			function updateDisplay() {
+			const updateDefaultGroupVisibility = () => {
 				defaultGroup.classList.toggle('hidden', !enableDefaultInput.checked);
-			}
+			};
 
 			function setValues(value) {
 				stepControl.setValue(value.volumeStep);
@@ -987,21 +1123,7 @@
 				defaultVolumeControl.setValue(value.defaultVolume);
 				durationControl.setValue(value.overlayDuration);
 				fontSizeControl.setValue(value.overlayFontSize);
-				updateDisplay();
-			}
-
-			function getFocusableElements() {
-				return [...shadow.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex="0"]')]
-					.filter(element => !element.closest('.hidden'));
-			}
-
-			function focusElement(element) {
-				if (!element?.isConnected) return;
-				try {
-					element.focus({ preventScroll: true });
-				} catch {
-					element.focus();
-				}
+				updateDefaultGroupVisibility();
 			}
 
 			function onKeyDown(event) {
@@ -1010,32 +1132,14 @@
 					closeSettings();
 					return;
 				}
-				if (event.key !== 'Tab') return;
+				if (event.key === 'Tab') handleSettingsTab(event, shadow);
+			}
 
-				const focusable = getFocusableElements();
-				if (!focusable.length) return;
-				const inlineEditor = activeInlineEditor?.shadow === shadow ? activeInlineEditor : null;
-				if (inlineEditor && document.activeElement === inlineEditor.input) {
-					const originIndex = focusable.indexOf(inlineEditor.valueEl);
-					const baseIndex = originIndex >= 0 ? originIndex : 0;
-					const nextIndex = (baseIndex + (event.shiftKey ? -1 : 1) + focusable.length) % focusable.length;
-					event.preventDefault();
-					inlineEditor.finish(true);
-					focusElement(focusable[nextIndex]);
-					return;
-				}
-
-				const currentIndex = focusable.indexOf(shadow.activeElement);
-				if (event.shiftKey && currentIndex <= 0) {
-					event.preventDefault();
-					focusElement(focusable[focusable.length - 1]);
-				} else if (!event.shiftKey && currentIndex === focusable.length - 1) {
-					event.preventDefault();
-					focusElement(focusable[0]);
-				} else if (currentIndex < 0) {
-					event.preventDefault();
-					focusElement(event.shiftKey ? focusable[focusable.length - 1] : focusable[0]);
-				}
+			// Eventos de teclado originados no modal não chegam aos atalhos do YouTube:
+			// com o shadow root fechado, o alvo aparente seria o host, não um campo editável.
+			function onHostKeyEvent(event) {
+				if (event.type === 'keydown') onKeyDown(event);
+				event.stopPropagation();
 			}
 
 			function closeSettings() {
@@ -1045,9 +1149,7 @@
 					activeInlineEditor.finish(false);
 				}
 				host.remove();
-				if (previousFocus?.isConnected && typeof previousFocus.focus === 'function') {
-					focusElement(previousFocus);
-				}
+				if (previousFocus?.isConnected) focusElement(previousFocus);
 			}
 
 			function persistCurrentValues() {
@@ -1060,7 +1162,7 @@
 				});
 			}
 
-			enableDefaultInput.addEventListener('change', updateDisplay);
+			enableDefaultInput.addEventListener('change', updateDefaultGroupVisibility);
 
 			const closeXButton = createEl('button', {
 				className: 'close-x',
@@ -1116,6 +1218,7 @@
 								textContent: 'Volume padrão automático'
 							}),
 							createEl('div', {
+								id: `${SETTINGS_ID}-enable-default-volume-description`,
 								className: 'description',
 								textContent: 'Aplicar ao abrir cada vídeo.'
 							})
@@ -1140,67 +1243,62 @@
 			const backdrop = createEl('div', {
 				className: 'backdrop',
 				onClick: event => {
-					if (event.target === backdrop) {
-						closeSettings();
-					}
+					if (event.target === backdrop) closeSettings();
 				}
 			}, [panel]);
 
 			setValues(settings);
 			shadow.appendChild(backdrop);
+			for (const type of ['keydown', 'keyup', 'keypress']) {
+				host.addEventListener(type, onHostKeyEvent);
+			}
+			// Continua necessário para Esc/Tab com o foco no editor numérico (fora do host).
 			document.addEventListener('keydown', onKeyDown);
 			document.addEventListener(SETTINGS_CLOSE_EVENT, closeSettings);
 			focusElement(stepControl.inputEl);
 		} catch (error) {
-			console.error('[YouTube Volume Control] Falha ao abrir configurações:', error);
+			console.error(`${LOG_PREFIX} Falha ao abrir configurações:`, error);
 		}
 	}
 
 	GM_registerMenuCommand('Configurações do controle de volume', openSettings);
 
-	// === YOUTUBE PLAYER ===
+	// === INTERAÇÃO MANUAL DE VOLUME ===
 	function getVideoId() {
 		if (location.pathname !== '/watch') return null;
 		return new URLSearchParams(location.search).get('v');
 	}
 
-	function getPlayer(target) {
-		if (!(target instanceof Element)) return null;
-		const player = target.closest(PLAYER_SELECTOR);
-		if (!player || !player.isConnected) return null;
-		if (typeof player.getVolume !== 'function' ||
-			typeof player.setVolume !== 'function') return null;
-		return player;
-	}
-
-	// Resolve o player pela origem real do evento; não captura scroll da página fora do vídeo.
-	function getPlayerFromEvent(event) {
-		const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
-		for (const node of path) {
-			if (node instanceof Element) {
-				const player = getPlayer(node);
-				if (player) return player;
-			}
-		}
-		return null;
-	}
-
-	// Uma interação manual de volume invalida qualquer tentativa automática ainda pendente.
-	function handleUserVolumeInteraction(event) {
-		const target = event.target;
-		if (!(target instanceof Element)) return;
-		const insidePlayer = Boolean(target.closest(PLAYER_SELECTOR));
-		const volumeControl = Boolean(target.closest(VOLUME_CONTROL_SELECTOR));
-		const volumeShortcut = event.type === 'keydown' && insidePlayer &&
-			['arrowup', 'arrowdown', 'm'].includes(String(event.key || '').toLowerCase());
-		if (!volumeControl && !volumeShortcut) return;
+	// Uma interação manual invalida qualquer tentativa automática ainda pendente.
+	function markManualVolumeInteraction(videoId = getVideoId()) {
 		defaultVolumeToken++;
 		cancelDefaultVolumeRetry();
-		const videoId = getVideoId();
 		if (videoId) lastDefaultVideoId = videoId;
 	}
 
-	// === VOLUME INDICATOR ===
+	function handleUserVolumeInteraction(event) {
+		const target = event.target;
+		if (!(target instanceof Element) || isFromSettingsUi(event)) return;
+		const volumeControl = Boolean(target.closest(VOLUME_CONTROL_SELECTOR));
+		let volumeShortcut = false;
+		if (event.type === 'keydown' && VOLUME_SHORTCUT_KEYS.includes(String(event.key || '').toLowerCase())) {
+			const insidePlayer = Boolean(target.closest(PLAYER_SELECTOR));
+			// Os atalhos globais do YouTube também funcionam com o foco no documento.
+			const globalTarget = target === document.body || target === document.documentElement;
+			volumeShortcut = insidePlayer || (globalTarget && Boolean(getVideoId()));
+		}
+		if (volumeControl || volumeShortcut) markManualVolumeInteraction();
+	}
+
+	function readPlayerMuted(player) {
+		try {
+			return typeof player.isMuted === 'function' ? Boolean(player.isMuted()) : false;
+		} catch {
+			return false;
+		}
+	}
+
+	// === INDICADOR DE VOLUME ===
 	function getVolumeIcon(volume, muted) {
 		if (muted || volume === 0) return '🔇';
 		if (volume < 50) return '🔉';
@@ -1216,9 +1314,14 @@
 		}
 	}
 
+	function setOverlayVisualState(el, visible) {
+		el.style.opacity = visible ? '1' : '0';
+		el.style.transform = visible ? OVERLAY_VISIBLE_TRANSFORM : OVERLAY_HIDDEN_TRANSFORM;
+	}
+
 	function createOverlayElement() {
 		const el = createEl('div', {
-			id: OVERLAY_ID,
+			[OVERLAY_ATTRIBUTE]: '1',
 			role: 'status',
 			'aria-live': 'polite'
 		});
@@ -1242,19 +1345,14 @@
 			boxShadow: '0 6px 24px rgba(0, 0, 0, 0.35)',
 			zIndex: '999999',
 			pointerEvents: 'none',
-			opacity: '0',
-			transform: 'translateY(-4px) scale(0.97)',
 			transition: 'opacity 140ms ease, transform 140ms ease',
 			visibility: 'hidden'
 		});
+		setOverlayVisualState(el, false);
 		applyOverlayTypography(el);
 
-		const icon = createEl('span', {
-			className: 'yt-vol-icon',
-			'aria-hidden': 'true'
-		});
+		const icon = createEl('span', { className: 'yt-vol-icon', 'aria-hidden': 'true' });
 		const text = createEl('span', { className: 'yt-vol-text' });
-
 		el.append(icon, text);
 		overlayPartsByElement.set(el, { icon, text });
 		return el;
@@ -1263,17 +1361,12 @@
 	function getOverlay(player) {
 		let element = overlaysByPlayer.get(player);
 		if (!element) {
-			element = player.querySelector(`#${OVERLAY_ID}`) || createOverlayElement();
-			if (!element.querySelector('.yt-vol-text')) {
-				element = createOverlayElement();
-			}
+			element = player.querySelector(OVERLAY_SELECTOR);
+			if (!element || !element.querySelector('.yt-vol-text')) element = createOverlayElement();
 			overlaysByPlayer.set(player, element);
 		}
-		if (element.parentElement !== player) {
-			player.appendChild(element);
-		}
+		if (element.parentElement !== player) player.appendChild(element);
 		applyOverlayTypography(element);
-		activeOverlay = element;
 		return element;
 	}
 
@@ -1284,6 +1377,15 @@
 			overlayTimersByElement.set(element, state);
 		}
 		return state;
+	}
+
+	function clearOverlayTimers(timers) {
+		clearTimeout(timers.durationTimer);
+		clearTimeout(timers.hideTimer);
+		if (timers.frame !== null) cancelAnimationFrame(timers.frame);
+		timers.durationTimer = null;
+		timers.hideTimer = null;
+		timers.frame = null;
 	}
 
 	function showOverlay(player, volume, muted = false) {
@@ -1297,105 +1399,97 @@
 			overlayPartsByElement.set(element, parts);
 		}
 		if (parts.icon) parts.icon.textContent = getVolumeIcon(volume, muted);
-		if (parts.text) parts.text.textContent = `${volume}%`;
+		if (parts.text) parts.text.textContent = `${Math.round(volume)}%`;
 
 		const timers = getOverlayTimerState(element);
-		clearTimeout(timers.durationTimer);
-		clearTimeout(timers.hideTimer);
-		if (timers.frame !== null) cancelAnimationFrame(timers.frame);
-		timers.durationTimer = null;
-		timers.hideTimer = null;
+		clearOverlayTimers(timers);
 
 		element.style.visibility = 'visible';
 		timers.frame = requestAnimationFrame(() => {
 			timers.frame = null;
-			if (!element.isConnected) return;
-			element.style.opacity = '1';
-			element.style.transform = 'translateY(0) scale(1)';
+			if (element.isConnected) setOverlayVisualState(element, true);
 		});
 
 		timers.durationTimer = setTimeout(() => {
 			timers.durationTimer = null;
 			if (!element.isConnected) return;
-			element.style.opacity = '0';
-			element.style.transform = 'translateY(-4px) scale(0.97)';
+			setOverlayVisualState(element, false);
 			timers.hideTimer = setTimeout(() => {
-				if (element.isConnected) element.style.visibility = 'hidden';
 				timers.hideTimer = null;
-			}, 150);
+				if (element.isConnected) element.style.visibility = 'hidden';
+			}, OVERLAY_HIDE_TRANSITION_MS);
 		}, settings.overlayDuration);
 	}
 
+	function safeShowOverlay(player, volume, muted) {
+		try {
+			showOverlay(player, volume, muted);
+		} catch (error) {
+			console.warn(`${LOG_PREFIX} Não foi possível exibir o indicador de volume:`, error);
+		}
+	}
+
 	function hideOverlay(element = null) {
-		const targets = element ? [element] : document.querySelectorAll(`#${OVERLAY_ID}`);
+		const targets = element ? [element] : document.querySelectorAll(OVERLAY_SELECTOR);
 		for (const target of targets) {
-			const timers = getOverlayTimerState(target);
-			clearTimeout(timers.durationTimer);
-			clearTimeout(timers.hideTimer);
-			if (timers.frame !== null) cancelAnimationFrame(timers.frame);
-			timers.durationTimer = null;
-			timers.hideTimer = null;
-			timers.frame = null;
+			clearOverlayTimers(getOverlayTimerState(target));
 			if (target.isConnected) {
-				target.style.opacity = '0';
-				target.style.transform = 'translateY(-4px) scale(0.97)';
+				setOverlayVisualState(target, false);
 				target.style.visibility = 'hidden';
 			}
 		}
 	}
 
-	// Mantém a preferência nativa do YouTube sincronizada com alterações feitas pelo scroll.
+	// === PREFERÊNCIA NATIVA yt-player-volume ===
+	// Mantém a preferência do YouTube sincronizada com alterações feitas pelo scroll.
 	// O formato { data, creation, expiration } é interno do YouTube e pode mudar;
-	// por isso, só atualizamos registros reconhecidos e preservamos campos desconhecidos.
+	// por isso, só atualizamos registros já existentes e reconhecidos, preservando
+	// campos desconhecidos. Registros ausentes não são criados pelo userscript.
 	function isPlainRecord(value) {
 		return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 	}
 
 	function writeYouTubeVolumePreference(storage, volume, muted, storageType) {
-		const now = Date.now();
 		const raw = storage.getItem(YOUTUBE_VOLUME_STORAGE_KEY);
-		let envelope = {};
-		let previousData = {};
-		let dataAsString = storageType === 'local';
+		if (raw === null) return VOLUME_WRITE_RESULT.ABSENT;
 
-		if (raw !== null) {
-			let parsedEnvelope;
-			try {
-				parsedEnvelope = JSON.parse(raw);
-			} catch {
-				return false;
-			}
-			// Não substitui silenciosamente um formato desconhecido ou corrompido.
-			if (!isPlainRecord(parsedEnvelope) || !Object.prototype.hasOwnProperty.call(parsedEnvelope, 'data')) {
-				return false;
-			}
-			envelope = parsedEnvelope;
-			if (typeof envelope.data === 'string') {
-				try {
-					previousData = JSON.parse(envelope.data);
-				} catch {
-					return false;
-				}
-				dataAsString = true;
-			} else {
-				previousData = envelope.data;
-				dataAsString = false;
-			}
-			if (!isPlainRecord(previousData)) return false;
+		let envelope;
+		try {
+			envelope = JSON.parse(raw);
+		} catch {
+			return VOLUME_WRITE_RESULT.UNRECOGNIZED;
+		}
+		if (!isPlainRecord(envelope) || !Object.prototype.hasOwnProperty.call(envelope, 'data')) {
+			return VOLUME_WRITE_RESULT.UNRECOGNIZED;
 		}
 
-		const updatedData = {
-			...previousData,
-			volume,
-			muted: Boolean(muted)
-		};
+		const dataAsString = typeof envelope.data === 'string';
+		let previousData;
+		if (dataAsString) {
+			try {
+				previousData = JSON.parse(envelope.data);
+			} catch {
+				return VOLUME_WRITE_RESULT.UNRECOGNIZED;
+			}
+		} else {
+			previousData = envelope.data;
+		}
+		if (!isPlainRecord(previousData)) return VOLUME_WRITE_RESULT.UNRECOGNIZED;
+
+		const now = Date.now();
+		const updatedData = { ...previousData, volume, muted: Boolean(muted) };
 		envelope.data = dataAsString ? JSON.stringify(updatedData) : updatedData;
 		envelope.creation = now;
-		if (storageType === 'local') {
-			envelope.expiration = now + YOUTUBE_VOLUME_STORAGE_TTL_MS;
-		}
+		if (storageType === 'local') envelope.expiration = now + YOUTUBE_VOLUME_STORAGE_TTL_MS;
 		storage.setItem(YOUTUBE_VOLUME_STORAGE_KEY, JSON.stringify(envelope));
-		return true;
+		return VOLUME_WRITE_RESULT.WRITTEN;
+	}
+
+	function warnVolumeStorageOnce(storageType, message, error) {
+		if (warnedVolumeStorageTypes.has(storageType)) return;
+		warnedVolumeStorageTypes.add(storageType);
+		if (error === undefined) console.warn(`${LOG_PREFIX} ${message}`);
+		else console.warn(`${LOG_PREFIX} ${message}`, error);
 	}
 
 	function persistYouTubeVolumePreference(volume, muted) {
@@ -1407,56 +1501,120 @@
 		for (const storageType of ['local', 'session']) {
 			try {
 				const storage = storageType === 'local' ? window.localStorage : window.sessionStorage;
-				if (writeYouTubeVolumePreference(storage, safeVolume, muted, storageType)) {
+				const result = writeYouTubeVolumePreference(storage, safeVolume, muted, storageType);
+				if (result === VOLUME_WRITE_RESULT.WRITTEN) {
 					saved = true;
 					warnedVolumeStorageTypes.delete(storageType);
-				} else if (!warnedVolumeStorageTypes.has(storageType)) {
-					warnedVolumeStorageTypes.add(storageType);
-					console.warn(`[YouTube Volume Control] O formato de yt-player-volume no ${storageType}Storage não foi reconhecido; a preferência foi preservada sem alteração.`);
+				} else if (result === VOLUME_WRITE_RESULT.UNRECOGNIZED) {
+					warnVolumeStorageOnce(storageType, `O formato de yt-player-volume no ${storageType}Storage não foi reconhecido; a preferência foi preservada sem alteração.`);
 				}
 			} catch (error) {
-				if (!warnedVolumeStorageTypes.has(storageType)) {
-					warnedVolumeStorageTypes.add(storageType);
-					console.warn(`[YouTube Volume Control] Não foi possível atualizar yt-player-volume no ${storageType}Storage:`, error);
-				}
+				warnVolumeStorageOnce(storageType, `Não foi possível atualizar yt-player-volume no ${storageType}Storage:`, error);
 			}
 		}
 		return saved;
 	}
 
-	// === MOUSE WHEEL CONTROL ===
+	// A gravação é síncrona; agrupa rajadas de scroll e grava apenas o valor final.
+	function schedulePersistYouTubeVolumePreference(volume, muted) {
+		pendingVolumePreference = { volume, muted };
+		if (persistVolumeTimer !== null) clearTimeout(persistVolumeTimer);
+		persistVolumeTimer = setTimeout(flushPendingVolumePreference, PERSIST_DEBOUNCE_MS);
+	}
+
+	function flushPendingVolumePreference() {
+		if (persistVolumeTimer !== null) {
+			clearTimeout(persistVolumeTimer);
+			persistVolumeTimer = null;
+		}
+		if (!pendingVolumePreference) return false;
+		const { volume, muted } = pendingVolumePreference;
+		pendingVolumePreference = null;
+		return persistYouTubeVolumePreference(volume, muted);
+	}
+
+	// === CONTROLE PELA RODA DO MOUSE ===
+	function resetWheelAccumulator() {
+		wheelAccumulatedPixels = 0;
+		wheelLastEventAt = 0;
+	}
+
+	// Converte um evento wheel em passos: +1 (aumentar), -1 (diminuir) ou 0 (ainda acumulando).
+	// Rodas convencionais geram um passo por clique; touchpads e rodas de alta resolução,
+	// que emitem muitos deltas pequenos, precisam acumular WHEEL_PIXELS_PER_STEP por passo.
+	function consumeWheelStep(event, now = Date.now()) {
+		const direction = event.deltaY < 0 ? 1 : -1;
+		if (event.deltaMode !== 0 || Math.abs(event.deltaY) >= WHEEL_NOTCH_MIN_PIXELS) {
+			resetWheelAccumulator();
+			return direction;
+		}
+		const upPixels = -event.deltaY;
+		if (now - wheelLastEventAt > WHEEL_IDLE_RESET_MS || Math.sign(upPixels) !== Math.sign(wheelAccumulatedPixels)) {
+			wheelAccumulatedPixels = 0;
+		}
+		wheelLastEventAt = now;
+		wheelAccumulatedPixels += upPixels;
+		if (Math.abs(wheelAccumulatedPixels) < WHEEL_PIXELS_PER_STEP) return 0;
+		wheelAccumulatedPixels -= Math.sign(wheelAccumulatedPixels) * WHEEL_PIXELS_PER_STEP;
+		return direction;
+	}
+
+	function consumeWheelEvent(event) {
+		event.preventDefault();
+		event.stopImmediatePropagation();
+	}
+
 	// Controla volume apenas quando a origem real do wheel está dentro do player;
 	// no estado ACTIVE das thumbnails, preserva a rolagem nativa do YouTube.
 	function handleWheel(event) {
-		if (location.pathname !== '/watch') return;
 		if (event.deltaY === 0) return;
 		if (event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
 		if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
-		if (!getVideoId()) return;
+		const videoId = getVideoId();
+		if (!videoId) return;
 
 		const player = getPlayerFromEvent(event);
 		if (!player) return;
-		if (shouldAllowFullscreenThumbsScroll(player)) return;
+		if (resolveThumbsWheelMode(player)) {
+			resetWheelAccumulator();
+			return;
+		}
 
 		let currentVolume;
 		try {
 			currentVolume = player.getVolume();
 		} catch (error) {
-			console.warn('[YouTube Volume Control] Não foi possível ler o volume do player:', error);
+			console.warn(`${LOG_PREFIX} Não foi possível ler o volume do player:`, error);
 			return;
 		}
 		if (!Number.isFinite(currentVolume)) return;
 
-		const delta = event.deltaY < 0 ? settings.volumeStep : -settings.volumeStep;
-		const newVolume = Math.max(0, Math.min(100, currentVolume + delta));
-		// Nos limites de 0% e 100%, não consumimos o wheel: a rolagem da página
-		// permanece disponível em vez de interceptar um evento sem alterar o volume.
-		if (newVolume === currentVolume) return;
+		// Nos limites de 0% e 100%, fora da tela cheia, o evento não é consumido e a página
+		// continua rolando. Em tela cheia o evento é consumido, porque a rolagem nativa
+		// abriria a grade de "Mais vídeos".
+		const direction = event.deltaY < 0 ? 1 : -1;
+		const atLimit = direction > 0 ? currentVolume >= 100 : currentVolume <= 0;
+		if (atLimit) {
+			resetWheelAccumulator();
+			if (isPlayerFullscreen(player)) {
+				consumeWheelEvent(event);
+				safeShowOverlay(player, currentVolume, readPlayerMuted(player));
+			}
+			return;
+		}
 
+		const step = consumeWheelStep(event);
+		if (step === 0) {
+			// Gesto de touchpad ainda abaixo de um passo: a página não deve rolar sob o player.
+			consumeWheelEvent(event);
+			return;
+		}
+
+		const newVolume = Math.max(0, Math.min(100, currentVolume + step * settings.volumeStep));
 		try {
 			player.setVolume(newVolume);
 		} catch (error) {
-			console.warn('[YouTube Volume Control] Não foi possível alterar o volume do player:', error);
+			console.warn(`${LOG_PREFIX} Não foi possível alterar o volume do player:`, error);
 			return;
 		}
 
@@ -1465,40 +1623,32 @@
 			const reportedVolume = player.getVolume();
 			if (Number.isFinite(reportedVolume)) actualVolume = reportedVolume;
 		} catch (error) {
-			console.warn('[YouTube Volume Control] Não foi possível confirmar o volume aplicado; usando o valor solicitado:', error);
+			console.warn(`${LOG_PREFIX} Não foi possível confirmar o volume aplicado; usando o valor solicitado:`, error);
 		}
-		if (Math.abs(actualVolume - currentVolume) < 0.5) {
-			console.warn('[YouTube Volume Control] O player não confirmou a alteração solicitada; o evento wheel não será consumido.');
+		if (Math.abs(actualVolume - currentVolume) < VOLUME_CHANGE_EPSILON) {
+			console.warn(`${LOG_PREFIX} O player não confirmou a alteração solicitada; o evento wheel não será consumido.`);
 			return;
 		}
 
 		// O player confirmou a alteração; somente agora o userscript assume o evento wheel.
-		event.preventDefault();
-		event.stopImmediatePropagation();
-		defaultVolumeToken++;
-		cancelDefaultVolumeRetry();
-		lastDefaultVideoId = getVideoId();
+		consumeWheelEvent(event);
+		markManualVolumeInteraction(videoId);
 
-		let isMuted = false;
-		try {
-			if (typeof player.isMuted === 'function') isMuted = Boolean(player.isMuted());
-			if (actualVolume > 0 && isMuted && typeof player.unMute === 'function') {
+		let isMuted = readPlayerMuted(player);
+		if (actualVolume > 0 && isMuted && typeof player.unMute === 'function') {
+			try {
 				player.unMute();
 				isMuted = false;
+			} catch (error) {
+				console.warn(`${LOG_PREFIX} Não foi possível atualizar o estado de mudo:`, error);
 			}
-		} catch (error) {
-			console.warn('[YouTube Volume Control] Não foi possível atualizar o estado de mudo:', error);
 		}
 
-		persistYouTubeVolumePreference(actualVolume, isMuted);
-		try {
-			showOverlay(player, actualVolume, isMuted);
-		} catch (error) {
-			console.warn('[YouTube Volume Control] Não foi possível exibir o indicador de volume:', error);
-		}
+		schedulePersistYouTubeVolumePreference(actualVolume, isMuted);
+		safeShowOverlay(player, actualVolume, isMuted);
 	}
 
-	// === DEFAULT VIDEO VOLUME ===
+	// === VOLUME PADRÃO AUTOMÁTICO ===
 	function cancelDefaultVolumeRetry() {
 		if (defaultVolumeRetryTimer !== null) {
 			clearTimeout(defaultVolumeRetryTimer);
@@ -1516,12 +1666,13 @@
 		if (getVideoId() !== videoId) return;
 		if (!settings.enableDefaultVolume) return;
 
-		const player = getPlayer(getCurrentPlayer());
-		if (player) {
+		const player = getCurrentPlayer();
+		if (isUsablePlayer(player)) {
 			try {
 				player.setVolume(settings.defaultVolume);
 				const appliedVolume = player.getVolume();
-				if (Number.isFinite(appliedVolume) && Math.abs(appliedVolume - settings.defaultVolume) <= 1) {
+				if (Number.isFinite(appliedVolume) &&
+					Math.abs(appliedVolume - settings.defaultVolume) <= DEFAULT_VOLUME_TOLERANCE) {
 					lastDefaultVideoId = videoId;
 					return;
 				}
@@ -1530,15 +1681,18 @@
 			}
 		}
 
-		if (attempts < 30) {
+		if (attempts < DEFAULT_VOLUME_MAX_ATTEMPTS) {
 			defaultVolumeRetryTimer = setTimeout(() => {
 				applyDefaultVolume(token, videoId, attempts + 1);
-			}, 250);
+			}, DEFAULT_VOLUME_RETRY_MS);
 		}
 	}
 
+	// === NAVEGAÇÃO SPA ===
 	function handleNavigationStart() {
+		flushPendingVolumePreference();
 		invalidateCurrentPlayerCache();
+		resetWheelAccumulator();
 		hideOverlay();
 		resetFullscreenThumbsMode();
 		cancelDefaultVolumeRetry();
@@ -1557,16 +1711,14 @@
 		applyDefaultVolume(token, videoId);
 	}
 
-	// === INITIALIZATION ===
-	window.addEventListener('wheel', handleWheel, {
-		capture: true,
-		passive: false
-	});
+	// === INICIALIZAÇÃO ===
+	window.addEventListener('wheel', handleWheel, { capture: true, passive: false });
 	document.addEventListener('click', handleDocumentClick, { capture: true });
 	document.addEventListener('pointerdown', handleUserVolumeInteraction, { capture: true });
 	document.addEventListener('keydown', handleUserVolumeInteraction, { capture: true });
 	document.addEventListener('keydown', handleFullscreenThumbsShortcut, { capture: true });
 	window.addEventListener('scroll', handleWindowScroll, { capture: true, passive: true });
+	window.addEventListener('pagehide', flushPendingVolumePreference);
 	document.addEventListener('fullscreenchange', handleFullscreenChange);
 	window.addEventListener('yt-navigate-start', handleNavigationStart);
 	window.addEventListener('yt-navigate-finish', handleNavigationFinish);

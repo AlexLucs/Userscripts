@@ -1,8 +1,46 @@
 # Changelog — YouTube Volume Control on Scroll
 
 As mudanças relevantes de cada versão são registradas abaixo, da mais recente para a mais antiga.
+O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), e as versões seguem o [Versionamento Semântico](https://semver.org/lang/pt-BR/). As versões anteriores à 1.9.0 não têm data registrada.
 
-### 1.8.0
+## [Não publicado]
+
+## [1.9.0] - 2026-12-09
+
+### Corrigido
+- O botão de fechar da grade "Mais vídeos" deixou de ser tratado como botão de alternância; o fechamento explícito agora é avaliado antes e encerra o modo de thumbnails imediatamente.
+- A detecção de fechamento passou a usar somente rótulos acessíveis (`aria-label`, `title`, `data-title-no-tooltip`) e classes, com limite de palavra; títulos de vídeos como "Closet" ou "Hideout" não encerram mais o modo.
+- A alternância "Mais vídeos" reconhece apenas o botão de expansão conhecido ou controles rotulados como "mais vídeos"/"more videos"; botões genéricos da grade e cartões de vídeo foram excluídos.
+- A seleção do player prioriza de fato o player em tela cheia, mesmo quando existe outro player tocando antes dele no DOM.
+- Teclas pressionadas no modal de configurações não chegam mais aos atalhos do YouTube (setas, Espaço, `V`), nem contam como interação manual de volume.
+- Em tela cheia, a roda nos limites de 0% e 100% é consumida e exibe o indicador, em vez de abrir a grade nativa de "Mais vídeos".
+- O userscript não cria mais `yt-player-volume` quando o registro não existe; apenas atualiza registros já gravados pelo YouTube em formato reconhecido.
+- Atalhos de volume pressionados com o foco no documento também cancelam o volume padrão automático pendente.
+- O modal de configurações e o editor numérico passaram a ser exibidos também quando o player está em tela cheia.
+- O editor numérico é confirmado e fechado ao redimensionar a janela, evitando que fique fora da posição.
+
+### Alterado
+- Touchpads e rodas de alta resolução: deltas pequenos são acumulados (60 px por passo), enquanto rodas convencionais continuam gerando um passo por clique.
+- A gravação em `yt-player-volume` passou a ser agrupada (300 ms) e gravada também ao navegar ou sair da página.
+- O `MutationObserver` da grade deixou de observar o atributo `style`, que a barra de progresso altera a cada quadro.
+- Indicadores usam o atributo `data-vm-youtube-volume-overlay` em vez de um `id` repetido entre players.
+- `@match` restrito a `https://www.youtube.com/*`.
+- `@updateURL` e `@downloadURL` passaram a apontar para o branch `release`, para que alterações em `main` não sejam distribuídas automaticamente.
+- Workflow do GitHub Actions com `permissions: contents: read` e `persist-credentials: false`.
+
+### Refatorado
+- `openSettings()` dividido em `openInlineNumberEditor()`, `createEditableValue()`, `createRangeSettingControl()`, `handleSettingsTab()` e `applySettingsStylesheet()`; `setImportantStyles()` e `focusElement()` movidos para o escopo do módulo.
+- Novos auxiliares para eliminar duplicação: `withFullscreenPlayerNextFrame()`, `isThumbsOpeningTimedOut()`, `markFullscreenThumbsActive()`, `setOverlayVisualState()`, `clearOverlayTimers()`, `safeShowOverlay()`, `readPlayerMuted()`, `markManualVolumeInteraction()`, `findFullscreenPlayer()` e `findPrimaryPlayer()`.
+- `shouldAllowFullscreenThumbsScroll()` renomeado para `resolveThumbsWheelMode()`, com o efeito colateral documentado.
+- Removida a variável `activeOverlay`; a tipografia é reaplicada na próxima exibição do indicador.
+- Números soltos substituídos por constantes nomeadas e comentários de seção padronizados em português.
+
+### Testes e documentação
+- Suíte reescrita para testar comportamento: extração de funções por nome (e não por marcadores de texto), DOM simulado com seletores, testes de C1/C2, acumulador da roda, debounce da persistência, limites em tela cheia, seleção do player, filtro de mutações e inicialização completa do script.
+- O executor de testes passou a listar todas as falhas em vez de parar na primeira.
+- Adicionados `LICENSE`, `context.md` e campos `license`/`author` no `package.json`; README atualizado.
+
+## [1.8.0]
 - Tornado o tratamento do evento `wheel` resiliente: o evento só é consumido depois que `setVolume()` é executado com sucesso.
 - Definido o comportamento nos limites de 0% e 100%: o evento não é interceptado quando não há alteração possível.
 - Restringida a detecção de fechamento das thumbnails a controles relacionados à grade e com sinal específico de fechamento.
@@ -20,13 +58,13 @@ As mudanças relevantes de cada versão são registradas abaixo, da mais recente
 - Adicionado workflow do GitHub Actions para validação de sintaxe e testes em pushes e pull requests.
 - Criados README e documentação do comportamento, armazenamento, compatibilidade e desenvolvimento.
 
-### 1.7.1
+## [1.7.1]
 - Adicionada sincronização das alterações manuais de volume com `yt-player-volume` em `localStorage` e `sessionStorage`.
 - Preservados os campos adicionais conhecidos do envelope e dos dados internos de volume.
 - Atualizados volume e estado de mudo após alterações feitas pelo scroll.
 - Renovada a expiração do registro persistente no `localStorage`.
 
-### 1.7.0
+## [1.7.0]
 - Agrupadas atualizações da grade de thumbnails com `requestAnimationFrame` e temporizador não reiniciado por mutações contínuas.
 - Filtradas mutações irrelevantes do `MutationObserver` do player.
 - Adicionado cache controlado do player atual e dos elementos internos do indicador.
@@ -34,27 +72,27 @@ As mudanças relevantes de cada versão são registradas abaixo, da mais recente
 - Removidas funções auxiliares de detecção que deixaram de ser utilizadas.
 - Substituídos estilos CSS concatenados do indicador por atribuições explícitas.
 
-### 1.6.0
+## [1.6.0]
 - Centralizados valores padrão, limites, incrementos e unidades em `SETTING_SPECS`.
 - Criada uma função comum para construir controles deslizantes e seus valores editáveis.
 - Padronizada a edição numérica direta dos controles.
 - Corrigida a apresentação e o posicionamento visual do editor numérico fora do Shadow DOM.
 - Garantido o respeito ao incremento configurado na edição direta, incluindo passos de 250 ms para a duração do indicador.
 
-### 1.5.5
+## [1.5.5]
 - Corrigida a edição numérica direta, utilizando um campo de texto numérico fora do Shadow DOM para evitar conflito com atalhos do YouTube.
 - Filtrados caracteres não numéricos e mantidos os comandos Enter, Esc e perda de foco.
 
-### 1.5.4
+## [1.5.4]
 - Alterado o tratamento de teclado do editor para não interromper a entrada nativa dos caracteres digitados.
 - Mantidos os atalhos de confirmação e cancelamento da edição.
 
-### 1.5.3
+## [1.5.3]
 - Melhorada a detecção de visibilidade das thumbnails, considerando cartões individuais de vídeos.
 - Adicionada reavaliação do estado após a rolagem para restaurar o controle de volume quando os cartões desaparecem da área visível.
 - Ajustado o tratamento de teclado do editor numérico.
 
-### 1.5.2
+## [1.5.2]
 - Consolidada a alternância entre os estados de controle de volume, abertura da grade e navegação de thumbnails.
 - Corrigida a resolução do player após mudanças assíncronas do DOM.
 - Melhorado o tratamento de scroll para não interceptar eventos originados fora do player.
@@ -62,41 +100,41 @@ As mudanças relevantes de cada versão são registradas abaixo, da mais recente
 - Adicionada edição numérica direta ao campo de volume padrão.
 - Melhorado o controle de tentativas de aplicação do volume padrão durante a navegação SPA e após interação manual.
 
-### 1.5.1
+## [1.5.1]
 - Refinada a identificação da grade de thumbnails em tela cheia.
 - Melhorada a prevenção de montagens duplicadas e a recuperação do modal de configurações.
 - Ajustada a alternância entre scroll de thumbnails e controle de volume.
 
-### 1.5.0
+## [1.5.0]
 - Adicionado modo de navegação das thumbnails em tela cheia, ativado pelo botão "Mostrar mais vídeos" ou pelo atalho `V`.
 - Separado o comportamento do scroll entre navegação das thumbnails e controle de volume.
 - Iniciados ajustes para restaurar o controle de volume ao fechar a grade.
 - Melhorada a detecção da interface de thumbnails e a proteção contra modais duplicados.
 
-### 1.4.4
+## [1.4.4]
 - Corrigido e reorganizado o tratamento de eventos da interface de configurações.
 - Melhorado o fechamento do painel por clique externo e tecla `Esc`.
 - Mantidas as configurações e funcionalidades anteriores.
 
-### 1.4.3
+## [1.4.3]
 - Adicionada interface gráfica para configurações.
 - Armazenamento local das preferências via Violentmonkey (`GM_getValue` / `GM_setValue`).
 - Configurações independentes do código-fonte e preservadas entre atualizações.
 - Adicionado comando para abrir as configurações pelo menu do Violentmonkey.
 - Opções de incremento, volume padrão automático e duração do indicador.
 
-### 1.4.2
+## [1.4.2]
 - Indicador de volume reposicionado em relação ao player.
 - Adicionada opção de definir volume padrão ao abrir novos vídeos.
 - Incremento e volume padrão configuráveis no código.
 
-### 1.4.1
+## [1.4.1]
 - Corrigido conflito entre o controle de volume e a navegação de thumbnails em tela cheia.
 - Indicador reposicionado para o canto superior direito.
 - Exibição somente do percentual, com fonte ampliada.
 - Incremento padrão alterado para 1%.
 
-### 1.4.0
+## [1.4.0]
 - Reestruturado o controle de scroll.
 - Eliminado o `MutationObserver` global.
 - Adotado listener delegado para acompanhar dinamicamente o player.
@@ -105,7 +143,7 @@ As mudanças relevantes de cada versão são registradas abaixo, da mais recente
 - Melhorado o gerenciamento do indicador e dos temporizadores.
 - Adicionados metadados de atualização automática pelo GitHub.
 
-### 1.3.1
+## [1.3.1]
 - Versão original.
 - Controle de volume pela roda do mouse sobre o vídeo.
 - Incremento padrão de 10%.
