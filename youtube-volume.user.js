@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.4.5
+// @version      1.4.6
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -79,6 +79,176 @@
 		}
 	}
 
+	// === DOM HELPERS (TRUSTED TYPES SAFE) ===
+	function createEl(tag, props = {}, children = []) {
+		const el = document.createElement(tag);
+		for (const [key, value] of Object.entries(props)) {
+			if (value === undefined || value === null) continue;
+			if (key === 'className') {
+				el.className = value;
+			} else if (key === 'textContent') {
+				el.textContent = value;
+			} else if (key.startsWith('on') && typeof value === 'function') {
+				el.addEventListener(key.slice(2).toLowerCase(), value);
+			} else {
+				el.setAttribute(key, String(value));
+			}
+		}
+		for (const child of children) {
+			if (child !== null && child !== undefined) {
+				el.append(child);
+			}
+		}
+		return el;
+	}
+
+	const SETTINGS_CSS = `
+		:host {
+			all: initial;
+			--bg: #ffffff;
+			--text: #18181b;
+			--muted: #52525b;
+			--accent: #2563eb;
+			--accent-hover: #1d4ed8;
+			--btn-secondary: #e5e7eb;
+			--btn-secondary-text: #1f2937;
+			--border: rgba(0, 0, 0, 0.12);
+			--success: #15803d;
+			--error: #b91c1c;
+		}
+		@media (prefers-color-scheme: dark) {
+			:host {
+				--bg: #18181b;
+				--text: #f4f4f5;
+				--muted: #a1a1aa;
+				--accent: #3b82f6;
+				--accent-hover: #2563eb;
+				--btn-secondary: #27272a;
+				--btn-secondary-text: #f4f4f5;
+				--border: rgba(255, 255, 255, 0.14);
+				--success: #4ade80;
+				--error: #f87171;
+			}
+		}
+		* {
+			box-sizing: border-box;
+		}
+		.backdrop {
+			position: fixed;
+			inset: 0;
+			z-index: 2147483646;
+			background: rgba(0, 0, 0, 0.65);
+			backdrop-filter: blur(3px);
+			display: flex;
+			align-items: center;
+			justify-content: center;
+			font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+			color: var(--text);
+			padding: 16px;
+		}
+		.panel {
+			width: min(440px, 100%);
+			background: var(--bg);
+			border: 1px solid var(--border);
+			border-radius: 14px;
+			padding: 24px;
+			box-shadow: 0 12px 44px rgba(0, 0, 0, 0.45);
+		}
+		h2 {
+			margin: 0 0 20px;
+			font-size: 20px;
+			font-weight: 700;
+			letter-spacing: -0.01em;
+		}
+		.group {
+			margin-bottom: 20px;
+		}
+		.label {
+			display: flex;
+			justify-content: space-between;
+			align-items: center;
+			margin-bottom: 8px;
+			font-size: 14px;
+			font-weight: 600;
+		}
+		.value {
+			font-weight: 700;
+			font-variant-numeric: tabular-nums;
+			color: var(--accent);
+		}
+		input[type=range] {
+			width: 100%;
+			cursor: pointer;
+			accent-color: var(--accent);
+		}
+		input[type=checkbox] {
+			width: 18px;
+			height: 18px;
+			flex-shrink: 0;
+			accent-color: var(--accent);
+			cursor: pointer;
+		}
+		.description {
+			font-size: 12px;
+			color: var(--muted);
+			margin-top: 4px;
+			line-height: 1.4;
+		}
+		.row {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			gap: 14px;
+		}
+		.buttons {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 8px;
+			margin-top: 24px;
+		}
+		button {
+			border: 0;
+			border-radius: 8px;
+			padding: 10px 14px;
+			font-size: 13px;
+			font-weight: 600;
+			cursor: pointer;
+			transition: background-color 140ms ease, opacity 140ms ease;
+		}
+		button:focus-visible {
+			outline: 2px solid var(--accent);
+			outline-offset: 2px;
+		}
+		.save {
+			background: var(--accent);
+			color: #ffffff;
+			flex: 1 1 110px;
+		}
+		.save:hover {
+			background: var(--accent-hover);
+		}
+		.reset, .close {
+			background: var(--btn-secondary);
+			color: var(--btn-secondary-text);
+		}
+		.reset:hover, .close:hover {
+			opacity: 0.9;
+		}
+		.status {
+			font-size: 12px;
+			font-weight: 500;
+			margin-top: 12px;
+			min-height: 18px;
+			color: var(--success);
+		}
+		.status.error {
+			color: var(--error);
+		}
+		.hidden {
+			display: none !important;
+		}
+	`;
+
 	// === SETTINGS INTERFACE ===
 	function openSettings() {
 		try {
@@ -91,240 +261,84 @@
 			const mountRoot = document.body || document.documentElement;
 			if (!mountRoot) return;
 
-			const host = document.createElement('div');
-			host.id = SETTINGS_ID;
+			const host = createEl('div', { id: SETTINGS_ID });
 			mountRoot.appendChild(host);
 
 			const shadow = host.attachShadow({ mode: 'closed' });
-			shadow.innerHTML = `
-				<style>
-					:host {
-						all: initial;
-						--bg: #ffffff;
-						--text: #18181b;
-						--muted: #52525b;
-						--accent: #2563eb;
-						--accent-hover: #1d4ed8;
-						--btn-secondary: #e5e7eb;
-						--btn-secondary-text: #1f2937;
-						--border: rgba(0, 0, 0, 0.12);
-						--success: #15803d;
-						--error: #b91c1c;
-					}
-					@media (prefers-color-scheme: dark) {
-						:host {
-							--bg: #18181b;
-							--text: #f4f4f5;
-							--muted: #a1a1aa;
-							--accent: #3b82f6;
-							--accent-hover: #2563eb;
-							--btn-secondary: #27272a;
-							--btn-secondary-text: #f4f4f5;
-							--border: rgba(255, 255, 255, 0.14);
-							--success: #4ade80;
-							--error: #f87171;
-						}
-					}
-					* {
-						box-sizing: border-box;
-					}
-					.backdrop {
-						position: fixed;
-						inset: 0;
-						z-index: 2147483646;
-						background: rgba(0, 0, 0, 0.65);
-						backdrop-filter: blur(3px);
-						display: flex;
-						align-items: center;
-						justify-content: center;
-						font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
-						color: var(--text);
-						padding: 16px;
-					}
-					.panel {
-						width: min(440px, 100%);
-						background: var(--bg);
-						border: 1px solid var(--border);
-						border-radius: 14px;
-						padding: 24px;
-						box-shadow: 0 12px 44px rgba(0, 0, 0, 0.45);
-					}
-					h2 {
-						margin: 0 0 20px;
-						font-size: 20px;
-						font-weight: 700;
-						letter-spacing: -0.01em;
-					}
-					.group {
-						margin-bottom: 20px;
-					}
-					.label {
-						display: flex;
-						justify-content: space-between;
-						align-items: center;
-						margin-bottom: 8px;
-						font-size: 14px;
-						font-weight: 600;
-					}
-					.value {
-						font-weight: 700;
-						font-variant-numeric: tabular-nums;
-						color: var(--accent);
-					}
-					input[type=range] {
-						width: 100%;
-						cursor: pointer;
-						accent-color: var(--accent);
-					}
-					input[type=checkbox] {
-						width: 18px;
-						height: 18px;
-						flex-shrink: 0;
-						accent-color: var(--accent);
-						cursor: pointer;
-					}
-					.description {
-						font-size: 12px;
-						color: var(--muted);
-						margin-top: 4px;
-						line-height: 1.4;
-					}
-					.row {
-						display: flex;
-						align-items: center;
-						justify-content: space-between;
-						gap: 14px;
-					}
-					.buttons {
-						display: flex;
-						flex-wrap: wrap;
-						gap: 8px;
-						margin-top: 24px;
-					}
-					button {
-						border: 0;
-						border-radius: 8px;
-						padding: 10px 14px;
-						font-size: 13px;
-						font-weight: 600;
-						cursor: pointer;
-						transition: background-color 140ms ease, opacity 140ms ease;
-					}
-					button:focus-visible {
-						outline: 2px solid var(--accent);
-						outline-offset: 2px;
-					}
-					.save {
-						background: var(--accent);
-						color: #ffffff;
-						flex: 1 1 110px;
-					}
-					.save:hover {
-						background: var(--accent-hover);
-					}
-					.reset, .close {
-						background: var(--btn-secondary);
-						color: var(--btn-secondary-text);
-					}
-					.reset:hover, .close:hover {
-						opacity: 0.9;
-					}
-					.status {
-						font-size: 12px;
-						font-weight: 500;
-						margin-top: 12px;
-						min-height: 18px;
-						color: var(--success);
-					}
-					.status.error {
-						color: var(--error);
-					}
-					.hidden {
-						display: none !important;
-					}
-				</style>
-				<div class="backdrop" id="backdrop">
-					<div class="panel" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-						<h2 id="settings-title">YouTube Volume Control</h2>
-						<div class="group">
-							<div class="label">
-								<span>Incremento por rolagem</span>
-								<span class="value" id="step-value"></span>
-							</div>
-							<input id="step" type="range" min="1" max="50" step="1">
-							<div class="description">
-								Percentual de alteração a cada movimento do scroll.
-							</div>
-						</div>
-						<div class="group">
-							<div class="row">
-								<div>
-									<div class="label">Volume padrão automático</div>
-									<div class="description">
-										Aplicar ao abrir cada vídeo.
-									</div>
-								</div>
-								<input id="enable-default" type="checkbox">
-							</div>
-						</div>
-						<div class="group" id="default-group">
-							<div class="label">
-								<span>Volume padrão</span>
-								<span class="value" id="default-value"></span>
-							</div>
-							<input id="default-volume" type="range" min="0" max="100" step="1">
-						</div>
-						<div class="group">
-							<div class="label">
-								<span>Duração do indicador</span>
-								<span class="value" id="duration-value"></span>
-							</div>
-							<input id="duration" type="range" min="250" max="3000" step="250">
-							<div class="description">
-								Tempo de exibição do percentual na tela.
-							</div>
-						</div>
-						<div class="buttons">
-							<button class="reset" id="reset" type="button">Restaurar padrões</button>
-							<button class="save" id="save" type="button">Salvar</button>
-							<button class="save" id="save-close" type="button">Salvar e fechar</button>
-							<button class="close" id="close" type="button">Fechar</button>
-						</div>
-						<div class="status" id="status" role="status" aria-live="polite"></div>
-					</div>
-				</div>
-			`;
 
-			const $ = id => shadow.getElementById(id);
-			const step = $('step');
-			const defaultVolume = $('default-volume');
-			const duration = $('duration');
-			const enableDefault = $('enable-default');
-			const defaultGroup = $('default-group');
-			const closeButton = $('close');
-			const saveButton = $('save');
-			const saveCloseButton = $('save-close');
-			const resetButton = $('reset');
-			const backdrop = $('backdrop');
-			const status = $('status');
+			// Usa adoptedStyleSheets quando disponível, com fallback para <style>.textContent
+			let appliedAdoptedSheet = false;
+			if (typeof CSSStyleSheet !== 'undefined' && 'adoptedStyleSheets' in shadow) {
+				try {
+					const sheet = new CSSStyleSheet();
+					sheet.replaceSync(SETTINGS_CSS);
+					shadow.adoptedStyleSheets = [sheet];
+					appliedAdoptedSheet = true;
+				} catch {
+					appliedAdoptedSheet = false;
+				}
+			}
+			if (!appliedAdoptedSheet) {
+				const styleEl = createEl('style', { textContent: SETTINGS_CSS });
+				shadow.appendChild(styleEl);
+			}
+
+			const stepValue = createEl('span', { className: 'value' });
+			const stepInput = createEl('input', {
+				type: 'range',
+				min: '1',
+				max: '50',
+				step: '1'
+			});
+
+			const enableDefaultInput = createEl('input', { type: 'checkbox' });
+
+			const defaultValue = createEl('span', { className: 'value' });
+			const defaultVolumeInput = createEl('input', {
+				type: 'range',
+				min: '0',
+				max: '100',
+				step: '1'
+			});
+			const defaultGroup = createEl('div', { className: 'group' }, [
+				createEl('div', { className: 'label' }, [
+					createEl('span', { textContent: 'Volume padrão' }),
+					defaultValue
+				]),
+				defaultVolumeInput
+			]);
+
+			const durationValue = createEl('span', { className: 'value' });
+			const durationInput = createEl('input', {
+				type: 'range',
+				min: '250',
+				max: '3000',
+				step: '250'
+			});
+
+			const statusEl = createEl('div', {
+				className: 'status',
+				role: 'status',
+				'aria-live': 'polite'
+			});
 
 			function setStatus(message, isError = false) {
-				status.textContent = message;
-				status.classList.toggle('error', isError);
+				statusEl.textContent = message;
+				statusEl.classList.toggle('error', isError);
 			}
 
 			function updateDisplay() {
-				$('step-value').textContent = `${step.value}%`;
-				$('default-value').textContent = `${defaultVolume.value}%`;
-				$('duration-value').textContent = `${duration.value} ms`;
-				defaultGroup.classList.toggle('hidden', !enableDefault.checked);
+				stepValue.textContent = `${stepInput.value}%`;
+				defaultValue.textContent = `${defaultVolumeInput.value}%`;
+				durationValue.textContent = `${durationInput.value} ms`;
+				defaultGroup.classList.toggle('hidden', !enableDefaultInput.checked);
 			}
 
 			function setValues(value) {
-				step.value = value.volumeStep;
-				enableDefault.checked = value.enableDefaultVolume;
-				defaultVolume.value = value.defaultVolume;
-				duration.value = value.overlayDuration;
+				stepInput.value = String(value.volumeStep);
+				enableDefaultInput.checked = Boolean(value.enableDefaultVolume);
+				defaultVolumeInput.value = String(value.defaultVolume);
+				durationInput.value = String(value.overlayDuration);
 				updateDisplay();
 			}
 
@@ -342,44 +356,130 @@
 
 			function persistCurrentValues() {
 				return saveSettings({
-					volumeStep: step.value,
-					enableDefaultVolume: enableDefault.checked,
-					defaultVolume: defaultVolume.value,
-					overlayDuration: duration.value
+					volumeStep: stepInput.value,
+					enableDefaultVolume: enableDefaultInput.checked,
+					defaultVolume: defaultVolumeInput.value,
+					overlayDuration: durationInput.value
 				});
 			}
 
-			setValues(settings);
-			step.addEventListener('input', updateDisplay);
-			defaultVolume.addEventListener('input', updateDisplay);
-			duration.addEventListener('input', updateDisplay);
-			enableDefault.addEventListener('change', updateDisplay);
+			stepInput.addEventListener('input', updateDisplay);
+			defaultVolumeInput.addEventListener('input', updateDisplay);
+			durationInput.addEventListener('input', updateDisplay);
+			enableDefaultInput.addEventListener('change', updateDisplay);
 
-			closeButton.addEventListener('click', closeSettings);
-			saveButton.addEventListener('click', () => {
-				if (persistCurrentValues()) {
-					setValues(settings);
-					setStatus('Configurações salvas.');
-				} else {
-					setStatus('Erro ao salvar configurações.', true);
+			const resetButton = createEl('button', {
+				className: 'reset',
+				type: 'button',
+				textContent: 'Restaurar padrões',
+				onClick: () => {
+					setValues(DEFAULT_SETTINGS);
+					setStatus('Valores padrão restaurados. Salve para confirmar.');
 				}
 			});
-			saveCloseButton.addEventListener('click', () => {
-				if (persistCurrentValues()) {
-					closeSettings();
-				} else {
-					setStatus('Erro ao salvar configurações.', true);
+
+			const saveButton = createEl('button', {
+				className: 'save',
+				type: 'button',
+				textContent: 'Salvar',
+				onClick: () => {
+					if (persistCurrentValues()) {
+						setValues(settings);
+						setStatus('Configurações salvas.');
+					} else {
+						setStatus('Erro ao salvar configurações.', true);
+					}
 				}
 			});
-			resetButton.addEventListener('click', () => {
-				setValues(DEFAULT_SETTINGS);
-				setStatus('Valores padrão restaurados. Salve para confirmar.');
-			});
-			backdrop.addEventListener('click', event => {
-				if (event.target === backdrop) {
-					closeSettings();
+
+			const saveCloseButton = createEl('button', {
+				className: 'save',
+				type: 'button',
+				textContent: 'Salvar e fechar',
+				onClick: () => {
+					if (persistCurrentValues()) {
+						closeSettings();
+					} else {
+						setStatus('Erro ao salvar configurações.', true);
+					}
 				}
 			});
+
+			const closeButton = createEl('button', {
+				className: 'close',
+				type: 'button',
+				textContent: 'Fechar',
+				onClick: closeSettings
+			});
+
+			const panel = createEl('div', {
+				className: 'panel',
+				role: 'dialog',
+				'aria-modal': 'true',
+				'aria-labelledby': 'settings-title'
+			}, [
+				createEl('h2', {
+					id: 'settings-title',
+					textContent: 'YouTube Volume Control'
+				}),
+				createEl('div', { className: 'group' }, [
+					createEl('div', { className: 'label' }, [
+						createEl('span', { textContent: 'Incremento por rolagem' }),
+						stepValue
+					]),
+					stepInput,
+					createEl('div', {
+						className: 'description',
+						textContent: 'Percentual de alteração a cada movimento do scroll.'
+					})
+				]),
+				createEl('div', { className: 'group' }, [
+					createEl('div', { className: 'row' }, [
+						createEl('div', {}, [
+							createEl('div', {
+								className: 'label',
+								textContent: 'Volume padrão automático'
+							}),
+							createEl('div', {
+								className: 'description',
+								textContent: 'Aplicar ao abrir cada vídeo.'
+							})
+						]),
+						enableDefaultInput
+					])
+				]),
+				defaultGroup,
+				createEl('div', { className: 'group' }, [
+					createEl('div', { className: 'label' }, [
+						createEl('span', { textContent: 'Duração do indicador' }),
+						durationValue
+					]),
+					durationInput,
+					createEl('div', {
+						className: 'description',
+						textContent: 'Tempo de exibição do percentual na tela.'
+					})
+				]),
+				createEl('div', { className: 'buttons' }, [
+					resetButton,
+					saveButton,
+					saveCloseButton,
+					closeButton
+				]),
+				statusEl
+			]);
+
+			const backdrop = createEl('div', {
+				className: 'backdrop',
+				onClick: event => {
+					if (event.target === backdrop) {
+						closeSettings();
+					}
+				}
+			}, [panel]);
+
+			setValues(settings);
+			shadow.appendChild(backdrop);
 			document.addEventListener('keydown', onKeyDown);
 		} catch (error) {
 			console.error('[YouTube Volume Control] Falha ao abrir configurações:', error);
@@ -411,8 +511,11 @@
 	}
 
 	function createOverlayElement() {
-		const el = document.createElement('div');
-		el.id = OVERLAY_ID;
+		const el = createEl('div', {
+			id: OVERLAY_ID,
+			role: 'status',
+			'aria-live': 'polite'
+		});
 		el.style.cssText = [
 			'position:absolute',
 			'top:clamp(12px, 2.5vw, 24px)',
@@ -439,15 +542,12 @@
 			'transition:opacity 140ms ease, transform 140ms ease',
 			'visibility:hidden'
 		].join(';');
-		el.setAttribute('role', 'status');
-		el.setAttribute('aria-live', 'polite');
 
-		const icon = document.createElement('span');
-		icon.className = 'yt-vol-icon';
-		icon.setAttribute('aria-hidden', 'true');
-
-		const text = document.createElement('span');
-		text.className = 'yt-vol-text';
+		const icon = createEl('span', {
+			className: 'yt-vol-icon',
+			'aria-hidden': 'true'
+		});
+		const text = createEl('span', { className: 'yt-vol-text' });
 
 		el.append(icon, text);
 		return el;
@@ -458,9 +558,7 @@
 		if (!element) {
 			element = player.querySelector(`#${OVERLAY_ID}`) || createOverlayElement();
 			if (!element.querySelector('.yt-vol-text')) {
-				element.replaceChildren();
-				const fresh = createOverlayElement();
-				element = fresh;
+				element = createOverlayElement();
 			}
 			overlaysByPlayer.set(player, element);
 		}
