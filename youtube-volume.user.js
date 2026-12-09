@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.4.8
+// @version      1.4.9
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -24,7 +24,8 @@
 		volumeStep: 5,
 		enableDefaultVolume: false,
 		defaultVolume: 20,
-		overlayDuration: 1000
+		overlayDuration: 1000,
+		overlayFontSize: 36
 	};
 	const STORAGE_KEY = 'youtubeVolumeSettings';
 	const OVERLAY_ID = 'vm-youtube-volume-overlay';
@@ -39,7 +40,7 @@
 	let lastDefaultVideoId = null;
 	let defaultVolumeToken = 0;
 	let defaultVolumeRetryTimer = null;
-	let fullscreenMoreVideosActive = false;
+	let fullscreenThumbsMode = false;
 
 	// === SETTINGS STORAGE ===
 	function clamp(value, min, max) {
@@ -58,7 +59,8 @@
 				volumeStep: clamp(saved.volumeStep ?? DEFAULT_SETTINGS.volumeStep, 1, 50),
 				enableDefaultVolume: Boolean(saved.enableDefaultVolume ?? DEFAULT_SETTINGS.enableDefaultVolume),
 				defaultVolume: clamp(saved.defaultVolume ?? DEFAULT_SETTINGS.defaultVolume, 0, 100),
-				overlayDuration: clamp(saved.overlayDuration ?? DEFAULT_SETTINGS.overlayDuration, 250, 3000)
+				overlayDuration: clamp(saved.overlayDuration ?? DEFAULT_SETTINGS.overlayDuration, 250, 3000),
+				overlayFontSize: clamp(saved.overlayFontSize ?? DEFAULT_SETTINGS.overlayFontSize, 14, 96)
 			};
 		} catch {
 			return { ...DEFAULT_SETTINGS };
@@ -70,21 +72,69 @@
 			volumeStep: clamp(newSettings.volumeStep, 1, 50),
 			enableDefaultVolume: Boolean(newSettings.enableDefaultVolume),
 			defaultVolume: clamp(newSettings.defaultVolume, 0, 100),
-			overlayDuration: clamp(newSettings.overlayDuration, 250, 3000)
+			overlayDuration: clamp(newSettings.overlayDuration, 250, 3000),
+			overlayFontSize: clamp(newSettings.overlayFontSize, 14, 96)
 		};
 		try {
 			GM_setValue(STORAGE_KEY, sanitized);
 			settings = sanitized;
+			if (activeOverlay) {
+				applyOverlayTypography(activeOverlay);
+			}
 			return true;
 		} catch {
 			return false;
 		}
 	}
 
-	// === FULLSCREEN "MORE VIDEOS" DETECTION ===
+	// === FULLSCREEN THUMBS / "MORE VIDEOS" STATE ===
 	function isPlayerFullscreen(player) {
 		if (!player) return false;
 		return Boolean(document.fullscreenElement) || player.classList.contains('ytp-fullscreen');
+	}
+
+	function getFullscreenThumbsContainers(player) {
+		const selectors = [
+			'.ytp-fullscreen-grid',
+			'.ytp-fullscreen-grid-main-content',
+			'.ytp-fullscreen-grid-stills',
+			'.ytp-more-videos',
+			'[class*="fullscreen-grid"]'
+		];
+		const found = [];
+		const seen = new Set();
+		for (const selector of selectors) {
+			for (const el of player.querySelectorAll(selector)) {
+				if (!seen.has(el)) {
+					seen.add(el);
+					found.push(el);
+				}
+			}
+		}
+		return found;
+	}
+
+	function isThumbsShelfInViewport(el) {
+		if (!el || !el.isConnected) return false;
+		const style = getComputedStyle(el);
+		if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+			return false;
+		}
+		const rect = el.getBoundingClientRect();
+		if (rect.width <= 0 || rect.height <= 0) return false;
+		const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+		// Considera visível apenas quando a grade realmente entrou na área da tela
+		return rect.top < vh - 24 && rect.bottom > 24;
+	}
+
+	function hasAnyVisibleThumbsShelf(player) {
+		const containers = getFullscreenThumbsContainers(player);
+		for (const el of containers) {
+			if (isThumbsShelfInViewport(el)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	function isMoreVideosShelfElement(el) {
@@ -94,6 +144,24 @@
 				'.ytp-fullscreen-grid, .ytp-fullscreen-grid-main-content, .ytp-fullscreen-grid-stills, ' +
 				'.ytp-more-videos, [class*="fullscreen-grid"]'
 			)
+		);
+	}
+
+	function isDismissThumbsButton(el) {
+		if (!(el instanceof Element)) return false;
+		const btn = el.closest('button, [role="button"]');
+		if (!btn) return false;
+		const text = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.textContent || ''} ${btn.className || ''}`.toLowerCase();
+		if (btn.getAttribute('aria-expanded') === 'false') return true;
+		return (
+			text.includes('minimizar') ||
+			text.includes('minimize') ||
+			text.includes('fechar') ||
+			text.includes('close') ||
+			text.includes('ocultar') ||
+			text.includes('hide') ||
+			text.includes('remover') ||
+			text.includes('remove')
 		);
 	}
 
@@ -113,7 +181,7 @@
 	function handleFullscreenChange() {
 		const player = document.querySelector(PLAYER_SELECTOR);
 		if (!isPlayerFullscreen(player)) {
-			fullscreenMoreVideosActive = false;
+			fullscreenThumbsMode = false;
 		}
 	}
 
@@ -123,45 +191,60 @@
 
 		const player = getPlayer(target) || document.querySelector(PLAYER_SELECTOR);
 		if (!isPlayerFullscreen(player)) {
-			fullscreenMoreVideosActive = false;
+			fullscreenThumbsMode = false;
+			return;
+		}
+
+		// Se clicou em botão de minimizar/fechar/remover relacionado à grade ou controle
+		if (isDismissThumbsButton(target) && (isMoreVideosToggleButton(target) || isMoreVideosShelfElement(target) || fullscreenThumbsMode)) {
+			fullscreenThumbsMode = false;
 			return;
 		}
 
 		if (isMoreVideosToggleButton(target)) {
-			// Alterna o estado quando o usuário clica no controle/botão de "Mais vídeos"
 			const toggleBtn = target.closest('button, [role="button"]');
 			const expandedAttr = toggleBtn?.getAttribute('aria-expanded');
 			if (expandedAttr === 'true') {
-				fullscreenMoreVideosActive = true;
+				fullscreenThumbsMode = true;
 			} else if (expandedAttr === 'false') {
-				fullscreenMoreVideosActive = false;
+				fullscreenThumbsMode = false;
 			} else {
-				fullscreenMoreVideosActive = !fullscreenMoreVideosActive;
+				fullscreenThumbsMode = !fullscreenThumbsMode;
 			}
 			return;
 		}
 
-		// Se o usuário clicou dentro da grade de "Mais vídeos", garante que o scroll fique liberado lá
 		if (isMoreVideosShelfElement(target)) {
-			fullscreenMoreVideosActive = true;
+			fullscreenThumbsMode = true;
 		}
 	}
 
-	function shouldAllowFullscreenMoreVideosScroll(player, target) {
+	function shouldAllowFullscreenThumbsScroll(player, target, deltaY) {
 		if (!isPlayerFullscreen(player)) {
-			fullscreenMoreVideosActive = false;
+			fullscreenThumbsMode = false;
 			return false;
 		}
 
-		// Se o cursor está diretamente sobre a área/grade de "Mais vídeos", deixa rolar
-		if (isMoreVideosShelfElement(target)) {
-			fullscreenMoreVideosActive = true;
+		const shelfVisible = hasAnyVisibleThumbsShelf(player);
+
+		// Se o usuário rola para cima e a grade já não está mais visível na tela, retorna ao modo vídeo
+		if (deltaY < 0 && !shelfVisible && !isMoreVideosShelfElement(target)) {
+			fullscreenThumbsMode = false;
+			return false;
+		}
+
+		if (isMoreVideosShelfElement(target) && shelfVisible) {
+			fullscreenThumbsMode = true;
 			return true;
 		}
 
-		// Se o usuário abriu "Mais vídeos" em tela cheia e ainda não minimizou, deixa rolar
-		if (fullscreenMoreVideosActive) {
+		if (fullscreenThumbsMode && shelfVisible) {
 			return true;
+		}
+
+		// Sincroniza flag caso a grade tenha saído da tela
+		if (!shelfVisible) {
+			fullscreenThumbsMode = false;
 		}
 
 		return false;
@@ -553,10 +636,31 @@
 				}
 			});
 
+			const fontSizeLabel = createEl('div', { className: 'label' }, [
+				createEl('span', { textContent: 'Tamanho do indicador' })
+			]);
+			const fontSizeInput = createEl('input', {
+				type: 'range',
+				min: '14',
+				max: '96',
+				step: '1'
+			});
+			const fontSizeDisplay = makeEditableValue({
+				labelContainer: fontSizeLabel,
+				getMin: () => 14,
+				getMax: () => 96,
+				getCurrent: () => fontSizeInput.value,
+				onCommit: val => {
+					fontSizeInput.value = String(val);
+					updateDisplay();
+				}
+			});
+
 			function updateDisplay() {
 				stepDisplay.setText(`${stepInput.value}%`);
 				defaultValueEl.textContent = `${defaultVolumeInput.value}%`;
 				durationDisplay.setText(`${durationInput.value} ms`);
+				fontSizeDisplay.setText(`${fontSizeInput.value} px`);
 				defaultGroup.classList.toggle('hidden', !enableDefaultInput.checked);
 			}
 
@@ -565,6 +669,7 @@
 				enableDefaultInput.checked = Boolean(value.enableDefaultVolume);
 				defaultVolumeInput.value = String(value.defaultVolume);
 				durationInput.value = String(value.overlayDuration);
+				fontSizeInput.value = String(value.overlayFontSize);
 				updateDisplay();
 			}
 
@@ -585,13 +690,15 @@
 					volumeStep: stepInput.value,
 					enableDefaultVolume: enableDefaultInput.checked,
 					defaultVolume: defaultVolumeInput.value,
-					overlayDuration: durationInput.value
+					overlayDuration: durationInput.value,
+					overlayFontSize: fontSizeInput.value
 				});
 			}
 
 			stepInput.addEventListener('input', updateDisplay);
 			defaultVolumeInput.addEventListener('input', updateDisplay);
 			durationInput.addEventListener('input', updateDisplay);
+			fontSizeInput.addEventListener('input', updateDisplay);
 			enableDefaultInput.addEventListener('change', updateDisplay);
 
 			const closeXButton = createEl('button', {
@@ -670,6 +777,14 @@
 						textContent: 'Tempo de exibição do percentual na tela.'
 					})
 				]),
+				createEl('div', { className: 'group' }, [
+					fontSizeLabel,
+					fontSizeInput,
+					createEl('div', {
+						className: 'description',
+						textContent: 'Tamanho do valor de volume exibido na tela.'
+					})
+				]),
 				createEl('div', { className: 'buttons' }, [
 					resetButton,
 					saveButton
@@ -722,6 +837,15 @@
 		return '🔊';
 	}
 
+	function applyOverlayTypography(el) {
+		const size = clamp(settings.overlayFontSize, 14, 96);
+		if (size === DEFAULT_SETTINGS.overlayFontSize) {
+			el.style.fontSize = 'clamp(20px, 3vw, 36px)';
+		} else {
+			el.style.fontSize = `${size}px`;
+		}
+	}
+
 	function createOverlayElement() {
 		const el = createEl('div', {
 			id: OVERLAY_ID,
@@ -740,7 +864,6 @@
 			'backdrop-filter:blur(6px)',
 			'color:#ffffff',
 			'font-family:system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif',
-			'font-size:clamp(20px, 3vw, 36px)',
 			'font-weight:700',
 			'font-variant-numeric:tabular-nums',
 			'line-height:1.15',
@@ -754,6 +877,7 @@
 			'transition:opacity 140ms ease, transform 140ms ease',
 			'visibility:hidden'
 		].join(';');
+		applyOverlayTypography(el);
 
 		const icon = createEl('span', {
 			className: 'yt-vol-icon',
@@ -777,6 +901,7 @@
 		if (element.parentElement !== player) {
 			player.appendChild(element);
 		}
+		applyOverlayTypography(element);
 		activeOverlay = element;
 		return element;
 	}
@@ -830,7 +955,7 @@
 
 		const player = getPlayer(event.target);
 		if (!player) return;
-		if (shouldAllowFullscreenMoreVideosScroll(player, event.target)) return;
+		if (shouldAllowFullscreenThumbsScroll(player, event.target, event.deltaY)) return;
 
 		let currentVolume;
 		try {
@@ -898,14 +1023,14 @@
 
 	function handleNavigationStart() {
 		hideOverlay();
-		fullscreenMoreVideosActive = false;
+		fullscreenThumbsMode = false;
 		cancelDefaultVolumeRetry();
 		defaultVolumeToken++;
 	}
 
 	function handleNavigationFinish() {
 		hideOverlay();
-		fullscreenMoreVideosActive = false;
+		fullscreenThumbsMode = false;
 		if (!settings.enableDefaultVolume) return;
 		const videoId = getVideoId();
 		if (!videoId || videoId === lastDefaultVideoId) return;
