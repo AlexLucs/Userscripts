@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.5.1
+// @version      1.5.2
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -25,7 +25,7 @@
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
 	// === DEFAULT SETTINGS ===
-	const SCRIPT_VERSION = '1.5.1';
+	const SCRIPT_VERSION = '1.5.2';
 	const DEFAULT_SETTINGS = {
 		volumeStep: 5,
 		enableDefaultVolume: false,
@@ -36,7 +36,11 @@
 	const STORAGE_KEY = 'youtubeVolumeSettings';
 	const OVERLAY_ID = 'vm-youtube-volume-overlay';
 	const SETTINGS_ID = 'vm-youtube-settings';
+	const SETTINGS_CLOSE_EVENT = 'vm-youtube-volume-close-settings';
 	const PLAYER_SELECTOR = '.html5-video-player';
+	const VOLUME_CONTROL_SELECTOR = '.ytp-volume-panel, .ytp-mute-button, .ytp-volume-slider, .ytp-volume-control';
+	const THUMBS_OPEN_TIMEOUT_MS = 5000;
+	const THUMBS_STATE = Object.freeze({ VOLUME: 'volume', OPENING: 'opening', ACTIVE: 'active' });
 
 	let settings = loadSettings();
 	const overlaysByPlayer = new WeakMap();
@@ -46,9 +50,9 @@
 	let lastDefaultVideoId = null;
 	let defaultVolumeToken = 0;
 	let defaultVolumeRetryTimer = null;
-	let fullscreenThumbsMode = false;
-	let fullscreenThumbsSeen = false;
+	let fullscreenThumbsState = THUMBS_STATE.VOLUME;
 	let fullscreenThumbsObserver = null;
+	let fullscreenThumbsActivatedAt = 0;
 
 	// === SETTINGS STORAGE ===
 	function clamp(value, min, max) {
@@ -97,10 +101,31 @@
 
 	// === FULLSCREEN THUMBS / "MORE VIDEOS" STATE ===
 	function isPlayerFullscreen(player) {
-		if (!player) return false;
+		if (!player || !player.isConnected) return false;
 		const fullscreenElement = document.fullscreenElement;
 		return player.classList.contains('ytp-fullscreen') ||
 			Boolean(fullscreenElement && (fullscreenElement === player || player.contains(fullscreenElement)));
+	}
+
+	// Prioriza o player em tela cheia e evita selecionar um player oculto/clonado do YouTube.
+	function getCurrentPlayer() {
+		const players = Array.from(document.querySelectorAll(PLAYER_SELECTOR)).filter(player =>
+			player.isConnected && typeof player.getVolume === 'function' && typeof player.setVolume === 'function'
+		);
+		if (!players.length) return null;
+		const fullscreenPlayer = players.find(isPlayerFullscreen);
+		if (fullscreenPlayer) return fullscreenPlayer;
+		const visiblePlayingPlayer = players.find(player => {
+			const video = player.querySelector('video');
+			const rect = player.getBoundingClientRect();
+			return video && video.readyState > 0 && rect.width > 0 && rect.height > 0 && !video.paused;
+		});
+		if (visiblePlayingPlayer) return visiblePlayingPlayer;
+		const visiblePlayer = players.find(player => {
+			const rect = player.getBoundingClientRect();
+			return rect.width > 0 && rect.height > 0;
+		});
+		return visiblePlayer || players[0];
 	}
 
 	function getFullscreenThumbsContainers(player) {
@@ -110,6 +135,7 @@
 			'.ytp-fullscreen-grid-main-content',
 			'.ytp-fullscreen-grid-stills',
 			'.ytp-fullscreen-grid-stills-container',
+			'[class*="fullscreen-grid"]',
 			'.ytp-modern-videowall-still',
 			'.ytp-more-videos'
 		];
@@ -191,22 +217,28 @@
 	}
 
 	function resetFullscreenThumbsMode() {
-		fullscreenThumbsMode = false;
-		fullscreenThumbsSeen = false;
+		fullscreenThumbsState = THUMBS_STATE.VOLUME;
+		fullscreenThumbsActivatedAt = 0;
+		if (fullscreenThumbsObserver) {
+			fullscreenThumbsObserver.disconnect();
+			fullscreenThumbsObserver = null;
+		}
 	}
 
 	function syncFullscreenThumbsState() {
-		const player = document.querySelector(PLAYER_SELECTOR);
+		const player = getCurrentPlayer();
 		if (!isPlayerFullscreen(player)) {
 			resetFullscreenThumbsMode();
 			return;
 		}
-		// A mera existência/visibilidade de elementos da grade não ativa o modo.
-		// Ele só é ativado por clique no controle ou pelo atalho V.
-		if (!fullscreenThumbsMode) return;
+		// A existência da grade não ativa o modo: a ativação continua explícita (botão ou tecla V).
+		if (fullscreenThumbsState === THUMBS_STATE.VOLUME) return;
 		if (hasAnyVisibleThumbsShelf(player)) {
-			fullscreenThumbsSeen = true;
-		} else if (fullscreenThumbsSeen) {
+			fullscreenThumbsState = THUMBS_STATE.ACTIVE;
+			fullscreenThumbsActivatedAt = 0;
+		} else if (fullscreenThumbsState === THUMBS_STATE.ACTIVE ||
+			(fullscreenThumbsActivatedAt && Date.now() - fullscreenThumbsActivatedAt > THUMBS_OPEN_TIMEOUT_MS)) {
+			// Evita deixar o scroll preso no modo nativo se o YouTube não abrir a grade.
 			resetFullscreenThumbsMode();
 		}
 	}
@@ -216,9 +248,9 @@
 			fullscreenThumbsObserver.disconnect();
 			fullscreenThumbsObserver = null;
 		}
-		if (!player) return;
+		if (!player || fullscreenThumbsState === THUMBS_STATE.VOLUME) return;
 		fullscreenThumbsObserver = new MutationObserver(() => {
-			if (fullscreenThumbsMode) requestAnimationFrame(syncFullscreenThumbsState);
+			if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) requestAnimationFrame(syncFullscreenThumbsState);
 		});
 		fullscreenThumbsObserver.observe(player, {
 			subtree: true,
@@ -229,23 +261,29 @@
 	}
 
 	function activateFullscreenThumbsMode(player) {
-		fullscreenThumbsMode = true;
-		fullscreenThumbsSeen = false;
-		if (player) observeFullscreenThumbs(player);
+		if (!isPlayerFullscreen(player)) return;
+		fullscreenThumbsState = THUMBS_STATE.OPENING;
+		fullscreenThumbsActivatedAt = Date.now();
+		observeFullscreenThumbs(player);
 		requestAnimationFrame(() => {
-			const currentPlayer = document.querySelector(PLAYER_SELECTOR);
-			if (!fullscreenThumbsMode || !isPlayerFullscreen(currentPlayer)) return;
-			if (hasAnyVisibleThumbsShelf(currentPlayer)) fullscreenThumbsSeen = true;
+			const currentPlayer = getCurrentPlayer();
+			if (fullscreenThumbsState === THUMBS_STATE.VOLUME || !isPlayerFullscreen(currentPlayer)) {
+				resetFullscreenThumbsMode();
+				return;
+			}
+			if (hasAnyVisibleThumbsShelf(currentPlayer)) {
+				fullscreenThumbsState = THUMBS_STATE.ACTIVE;
+				fullscreenThumbsActivatedAt = 0;
+				observeFullscreenThumbs(currentPlayer);
+			}
 		});
 	}
 
 	function handleFullscreenChange() {
-		const player = document.querySelector(PLAYER_SELECTOR);
+		const player = getCurrentPlayer();
 		if (!isPlayerFullscreen(player)) {
 			resetFullscreenThumbsMode();
-			if (fullscreenThumbsObserver) fullscreenThumbsObserver.disconnect();
-			fullscreenThumbsObserver = null;
-		} else {
+		} else if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) {
 			observeFullscreenThumbs(player);
 			syncFullscreenThumbsState();
 		}
@@ -254,39 +292,43 @@
 	function handleDocumentClick(event) {
 		const target = event.target;
 		if (!(target instanceof Element)) return;
-		const player = getPlayer(target) || document.querySelector(PLAYER_SELECTOR);
-		if (!isPlayerFullscreen(player)) {
-			resetFullscreenThumbsMode();
-			return;
-		}
+		const player = getPlayerFromEvent(event) || getCurrentPlayer();
+		if (!isPlayerFullscreen(player)) return;
 
 		const toggleButton = getMoreVideosButton(target);
 		if (toggleButton) {
-			// O clique é capturado antes do YouTube atualizar aria-expanded.
-			// Portanto, a leitura do estado é feita no próximo frame.
-			const wasActive = fullscreenThumbsMode;
+			// O clique é capturado antes de o YouTube atualizar aria-expanded.
+			const wasActive = fullscreenThumbsState !== THUMBS_STATE.VOLUME;
 			requestAnimationFrame(() => {
-				if (!isPlayerFullscreen(document.querySelector(PLAYER_SELECTOR))) {
+				const currentPlayer = getCurrentPlayer();
+				if (!isPlayerFullscreen(currentPlayer)) {
 					resetFullscreenThumbsMode();
 					return;
 				}
 				const expanded = toggleButton.isConnected ? toggleButton.getAttribute('aria-expanded') : null;
+				const shelfVisible = hasAnyVisibleThumbsShelf(currentPlayer);
 				if (expanded === 'false') {
 					resetFullscreenThumbsMode();
-				} else if (expanded === 'true' || hasAnyVisibleThumbsShelf(player)) {
-					activateFullscreenThumbsMode(player);
+				} else if (expanded === 'true' || shelfVisible) {
+					activateFullscreenThumbsMode(currentPlayer);
 				} else if (wasActive) {
 					resetFullscreenThumbsMode();
 				} else {
-					activateFullscreenThumbsMode(player);
+					activateFullscreenThumbsMode(currentPlayer);
 				}
 			});
 			return;
 		}
 
-		if (fullscreenThumbsMode) {
+		if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) {
 			requestAnimationFrame(() => {
-				if (isDismissThumbsButton(target) || !hasAnyVisibleThumbsShelf(player)) {
+				const currentPlayer = getCurrentPlayer();
+				if (!isPlayerFullscreen(currentPlayer)) {
+					resetFullscreenThumbsMode();
+					return;
+				}
+				if (isDismissThumbsButton(target) ||
+					(fullscreenThumbsState === THUMBS_STATE.ACTIVE && !hasAnyVisibleThumbsShelf(currentPlayer))) {
 					resetFullscreenThumbsMode();
 				}
 			});
@@ -294,21 +336,21 @@
 	}
 
 	function handleFullscreenThumbsShortcut(event) {
-		if (event.key === 'Escape' && fullscreenThumbsMode) {
+		if (event.key === 'Escape' && fullscreenThumbsState !== THUMBS_STATE.VOLUME) {
 			resetFullscreenThumbsMode();
 			return;
 		}
 		if (event.key?.toLowerCase() !== 'v' || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
 		const target = event.target;
 		if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')) return;
-		const player = document.querySelector(PLAYER_SELECTOR);
+		const player = getCurrentPlayer();
 		if (!isPlayerFullscreen(player)) return;
-		if (fullscreenThumbsMode) resetFullscreenThumbsMode();
+		if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) resetFullscreenThumbsMode();
 		else activateFullscreenThumbsMode(player);
 	}
 
 	function handleWindowScroll() {
-		if (fullscreenThumbsMode) requestAnimationFrame(syncFullscreenThumbsState);
+		if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) requestAnimationFrame(syncFullscreenThumbsState);
 	}
 
 	function shouldAllowFullscreenThumbsScroll(player) {
@@ -316,14 +358,17 @@
 			resetFullscreenThumbsMode();
 			return false;
 		}
-		if (!fullscreenThumbsMode) return false;
+		if (fullscreenThumbsState === THUMBS_STATE.VOLUME) return false;
 		const shelfVisible = hasAnyVisibleThumbsShelf(player);
-		if (shelfVisible) fullscreenThumbsSeen = true;
-		if (!shelfVisible && fullscreenThumbsSeen) {
+		if (shelfVisible) {
+			fullscreenThumbsState = THUMBS_STATE.ACTIVE;
+			fullscreenThumbsActivatedAt = 0;
+		} else if (fullscreenThumbsState === THUMBS_STATE.ACTIVE ||
+			(fullscreenThumbsActivatedAt && Date.now() - fullscreenThumbsActivatedAt > THUMBS_OPEN_TIMEOUT_MS)) {
 			resetFullscreenThumbsMode();
 			return false;
 		}
-		// Mantém o scroll nativo durante a abertura assíncrona da grade.
+		// Mantém o scroll nativo durante a abertura assíncrona e enquanto a grade estiver visível.
 		requestAnimationFrame(syncFullscreenThumbsState);
 		return true;
 	}
@@ -553,12 +598,9 @@
 	// === SETTINGS INTERFACE ===
 	function openSettings() {
 		try {
-			const existingHosts = document.querySelectorAll(`#${SETTINGS_ID}`);
-			if (existingHosts.length) {
-				// Remove eventuais montagens duplicadas deixadas por uma execução anterior.
-				existingHosts.forEach(host => host.remove());
-				return;
-			}
+			// Fecha montagens anteriores (inclusive de outra instância do userscript) e recria uma única janela.
+			document.dispatchEvent(new Event(SETTINGS_CLOSE_EVENT));
+			document.querySelectorAll(`#${SETTINGS_ID}`).forEach(host => host.remove());
 
 			const mountRoot = document.body || document.documentElement;
 			if (!mountRoot) return;
@@ -682,18 +724,27 @@
 
 			const enableDefaultInput = createEl('input', { type: 'checkbox' });
 
-			const defaultValueEl = createEl('span', { className: 'value' });
+			const defaultLabel = createEl('div', { className: 'label' }, [
+				createEl('span', { textContent: 'Volume padrão' })
+			]);
 			const defaultVolumeInput = createEl('input', {
 				type: 'range',
 				min: '0',
 				max: '100',
 				step: '1'
 			});
+			const defaultVolumeDisplay = makeEditableValue({
+				labelContainer: defaultLabel,
+				getMin: () => 0,
+				getMax: () => 100,
+				getCurrent: () => defaultVolumeInput.value,
+				onCommit: value => {
+					defaultVolumeInput.value = String(value);
+					updateDisplay();
+				}
+			});
 			const defaultGroup = createEl('div', { className: 'group' }, [
-				createEl('div', { className: 'label' }, [
-					createEl('span', { textContent: 'Volume padrão' }),
-					defaultValueEl
-				]),
+				defaultLabel,
 				defaultVolumeInput
 			]);
 
@@ -739,7 +790,7 @@
 
 			function updateDisplay() {
 				stepDisplay.setText(`${stepInput.value}%`);
-				defaultValueEl.textContent = `${defaultVolumeInput.value}%`;
+				defaultVolumeDisplay.setText(`${defaultVolumeInput.value}%`);
 				durationDisplay.setText(`${durationInput.value} ms`);
 				fontSizeDisplay.setText(`${fontSizeInput.value} px`);
 				defaultGroup.classList.toggle('hidden', !enableDefaultInput.checked);
@@ -763,6 +814,7 @@
 
 			function closeSettings() {
 				document.removeEventListener('keydown', onKeyDown);
+				document.removeEventListener(SETTINGS_CLOSE_EVENT, closeSettings);
 				host.remove();
 			}
 
@@ -889,6 +941,7 @@
 			setValues(settings);
 			shadow.appendChild(backdrop);
 			document.addEventListener('keydown', onKeyDown);
+			document.addEventListener(SETTINGS_CLOSE_EVENT, closeSettings);
 		} catch (error) {
 			console.error('[YouTube Volume Control] Falha ao abrir configurações:', error);
 		}
@@ -909,6 +962,33 @@
 		if (typeof player.getVolume !== 'function' ||
 			typeof player.setVolume !== 'function') return null;
 		return player;
+	}
+
+	// Resolve o player pela origem real do evento; não captura scroll da página fora do vídeo.
+	function getPlayerFromEvent(event) {
+		const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+		for (const node of path) {
+			if (node instanceof Element) {
+				const player = getPlayer(node);
+				if (player) return player;
+			}
+		}
+		return null;
+	}
+
+	// Uma interação manual de volume invalida qualquer tentativa automática ainda pendente.
+	function handleUserVolumeInteraction(event) {
+		const target = event.target;
+		if (!(target instanceof Element)) return;
+		const insidePlayer = Boolean(target.closest(PLAYER_SELECTOR));
+		const volumeControl = Boolean(target.closest(VOLUME_CONTROL_SELECTOR));
+		const volumeShortcut = event.type === 'keydown' && insidePlayer &&
+			['arrowup', 'arrowdown', 'm'].includes(String(event.key || '').toLowerCase());
+		if (!volumeControl && !volumeShortcut) return;
+		defaultVolumeToken++;
+		cancelDefaultVolumeRetry();
+		const videoId = getVideoId();
+		if (videoId) lastDefaultVideoId = videoId;
 	}
 
 	// === VOLUME INDICATOR ===
@@ -1034,7 +1114,7 @@
 		if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
 		if (!getVideoId()) return;
 
-		const player = getPlayer(event.target) || getPlayer(document.querySelector(PLAYER_SELECTOR));
+		const player = getPlayerFromEvent(event);
 		if (!player) return;
 		if (shouldAllowFullscreenThumbsScroll(player)) return;
 
@@ -1058,6 +1138,9 @@
 				isMuted = Boolean(player.isMuted());
 			}
 			if (newVolume !== currentVolume) {
+				defaultVolumeToken++;
+				cancelDefaultVolumeRetry();
+				lastDefaultVideoId = getVideoId();
 				player.setVolume(newVolume);
 			}
 			if (newVolume > 0 && isMuted && typeof player.unMute === 'function') {
@@ -1084,14 +1167,17 @@
 		if (getVideoId() !== videoId) return;
 		if (!settings.enableDefaultVolume) return;
 
-		const player = getPlayer(document.querySelector(PLAYER_SELECTOR));
+		const player = getPlayer(getCurrentPlayer());
 		if (player) {
 			try {
 				player.setVolume(settings.defaultVolume);
-				lastDefaultVideoId = videoId;
-				return;
+				const appliedVolume = player.getVolume();
+				if (Number.isFinite(appliedVolume) && Math.abs(appliedVolume - settings.defaultVolume) <= 1) {
+					lastDefaultVideoId = videoId;
+					return;
+				}
 			} catch {
-				// Retry if the player is not ready yet.
+				// O player ainda pode não estar pronto; tenta novamente sem sobrescrever uma interação manual.
 			}
 		}
 
@@ -1107,6 +1193,7 @@
 		resetFullscreenThumbsMode();
 		cancelDefaultVolumeRetry();
 		defaultVolumeToken++;
+		lastDefaultVideoId = null;
 	}
 
 	function handleNavigationFinish() {
@@ -1125,12 +1212,12 @@
 		passive: false
 	});
 	document.addEventListener('click', handleDocumentClick, { capture: true });
+	document.addEventListener('pointerdown', handleUserVolumeInteraction, { capture: true });
+	document.addEventListener('keydown', handleUserVolumeInteraction, { capture: true });
 	document.addEventListener('keydown', handleFullscreenThumbsShortcut, { capture: true });
 	window.addEventListener('scroll', handleWindowScroll, { capture: true, passive: true });
 	document.addEventListener('fullscreenchange', handleFullscreenChange);
 	window.addEventListener('yt-navigate-start', handleNavigationStart);
 	window.addEventListener('yt-navigate-finish', handleNavigationFinish);
-	const initialPlayer = document.querySelector(PLAYER_SELECTOR);
-	if (initialPlayer) observeFullscreenThumbs(initialPlayer);
 	handleNavigationFinish();
 })();
