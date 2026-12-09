@@ -108,7 +108,7 @@ class FakeElement {
   get className() { return [...this.classes].join(' '); }
   get id() { return this.attrs.id || ''; }
   getAttribute(name) {
-    if (name === 'class') return this.className;
+    if (name === 'class') return [...this.classes].join(' ');
     return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
   }
   matches(selectorList) {
@@ -260,6 +260,26 @@ test('persistência atualiza volume e mudo preservando metadados e formato', () 
   assert.equal(sessionEnvelope.expiration, undefined);
 });
 
+test('amostras reais do YouTube (2026-12) são reconhecidas e mantêm o formato', () => {
+  // Registros copiados do navegador; data é string JSON nos dois armazenamentos.
+  const localSample = '{"data":"{\\"volume\\":15,\\"muted\\":false}","expiration":1799396019016,"creation":1796804019016}';
+  const sessionSample = '{"data":"{\\"volume\\":15,\\"muted\\":false}","creation":1796804019016}';
+  const local = createStorage({ 'yt-player-volume': localSample });
+  const session = createStorage({ 'yt-player-volume': sessionSample });
+  const ctx = makePersistenceContext(local, session);
+  assert.equal(ctx.persistYouTubeVolumePreference(40, true), true);
+  const localEnvelope = JSON.parse(local.raw('yt-player-volume'));
+  const sessionEnvelope = JSON.parse(session.raw('yt-player-volume'));
+  assert.deepEqual(Object.keys(localEnvelope).sort(), ['creation', 'data', 'expiration']);
+  assert.deepEqual(Object.keys(sessionEnvelope).sort(), ['creation', 'data']);
+  assert.equal(typeof localEnvelope.data, 'string');
+  assert.equal(typeof sessionEnvelope.data, 'string');
+  assert.deepEqual(JSON.parse(localEnvelope.data), { volume: 40, muted: true });
+  assert.deepEqual(JSON.parse(sessionEnvelope.data), { volume: 40, muted: true });
+  assert.equal(localEnvelope.expiration - localEnvelope.creation, 30 * 24 * 60 * 60 * 1000);
+  assert.equal(ctx.warnings.length, 0);
+});
+
 test('persistência rejeita valores não finitos', () => {
   const { local, session } = knownEnvelopes();
   const ctx = makePersistenceContext(local, session);
@@ -393,6 +413,19 @@ test('mudança de direção e pausa longa reiniciam o acúmulo', () => {
   assert.equal(ctx.consumeWheelStep({ deltaY: -10, deltaMode: 0 }, 5000), 0, 'pausa descarta o acumulado');
 });
 
+test('sequência irregular de touchpad: deltas variados, inversão curta e pausa', () => {
+  const ctx = makeWheelStepContext();
+  const events = [
+    [-12, 0], [-25, 10], [-8, 20], [-20, 30],  // 65 px para cima: um passo, sobra 5
+    [6, 40],                                  // inversão curta: descarta o acumulado
+    [-20, 50], [-20, 60], [-15, 70],          // 55 px: ainda não completa
+    [-10, 400],                               // pausa longa: recomeça do zero
+    [-29, 410], [-29, 420], [-10, 430]        // 78 px desde a pausa: um passo
+  ];
+  const steps = events.map(([deltaY, time]) => ctx.consumeWheelStep({ deltaY, deltaMode: 0 }, time));
+  assert.deepEqual(steps, [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0]);
+});
+
 // --- handleWheel ---------------------------------------------------------------
 
 function runWheel({
@@ -422,7 +455,7 @@ function runWheel({
   const ctx = load({
     consts: ['LOG_PREFIX', 'VOLUME_CHANGE_EPSILON', 'WHEEL_NOTCH_MIN_PIXELS', 'WHEEL_PIXELS_PER_STEP', 'WHEEL_IDLE_RESET_MS'],
     vars: { wheelAccumulatedPixels: 0, wheelLastEventAt: 0 },
-    functions: ['resetWheelAccumulator', 'consumeWheelStep', 'consumeWheelEvent', 'readPlayerMuted', 'safeShowOverlay', 'handleWheel'],
+    functions: ['resetWheelAccumulator', 'consumeWheelStep', 'trySetPlayerVolume', 'consumeWheelEvent', 'readPlayerMuted', 'safeShowOverlay', 'handleWheel'],
     globals: {
       Date: { now: () => 1000 },
       getVideoId: () => 'video-1',
@@ -446,6 +479,25 @@ function runWheel({
   }
   return state;
 }
+
+test('trySetPlayerVolume distingue falha, aplicação sem confirmação e confirmação', () => {
+  const ctx = load({ functions: ['trySetPlayerVolume'] });
+  const failing = { setVolume() { throw new Error('x'); }, getVolume: () => 10 };
+  const unconfirmed = { setVolume() {}, getVolume() { throw new Error('y'); } };
+  const nonNumeric = { setVolume() {}, getVolume: () => undefined };
+  let volume = 10;
+  const working = { setVolume(v) { volume = v; }, getVolume: () => volume };
+  const failed = ctx.trySetPlayerVolume(failing, 20);
+  assert.equal(failed.applied, false);
+  assert.equal(failed.confirmedVolume, null);
+  assert.ok(failed.error);
+  const noRead = ctx.trySetPlayerVolume(unconfirmed, 20);
+  assert.deepEqual([noRead.applied, noRead.confirmedVolume], [true, null]);
+  assert.ok(noRead.error);
+  assert.deepEqual([ctx.trySetPlayerVolume(nonNumeric, 20).applied, ctx.trySetPlayerVolume(nonNumeric, 20).confirmedVolume], [true, null]);
+  const ok = ctx.trySetPlayerVolume(working, 20);
+  assert.deepEqual([ok.applied, ok.confirmedVolume, ok.error], [true, 20, null]);
+});
 
 test('wheel bem-sucedido altera, agenda a persistência e exibe o volume reportado', () => {
   const state = runWheel({ volume: 25, deltaY: -100 });
@@ -514,7 +566,7 @@ test('mudo desconhecido não é gravado como falso', () => {
   for (const mutedApi of ['missing', 'throws', 'invalid']) {
     const state = runWheel({ volume: 25, mutedApi });
     assert.deepEqual(state.scheduled, [30, null], mutedApi);
-    assert.deepEqual(state.overlay, [30, false], mutedApi);
+    assert.deepEqual(state.overlay, [30, null], mutedApi);
   }
 });
 
@@ -542,11 +594,11 @@ test('deltas pequenos de touchpad são consumidos sem alterar o volume até comp
 
 // --- Detecção de controles da grade (C1/C2) -----------------------------------
 
-const gridConsts = ['THUMB_CARD_SELECTOR', 'THUMB_GRID_SELECTOR', 'MORE_VIDEOS_BUTTON_SELECTOR', 'MORE_VIDEOS_LABELS',
-  'DISMISS_LABEL_PATTERN', 'DISMISS_CLASS_PATTERN'];
+const gridConsts = ['THUMB_CARD_SELECTOR', 'THUMB_GRID_SELECTOR', 'MORE_VIDEOS_BUTTON_SELECTOR', 'DISMISS_CLASS_PATTERN',
+  'GRID_OPEN_CLASS', 'GRID_CLOSED_CLASS'];
 const gridCtx = load({
   consts: gridConsts,
-  functions: ['getControlLabel', 'getMoreVideosButton', 'isDismissThumbsButton'],
+  functions: ['readNativeGridOpen', 'getMoreVideosButton', 'isDismissThumbsButton'],
   globals: { Element: FakeElement }
 });
 
@@ -556,48 +608,72 @@ function gridTree() {
   return { grid, card };
 }
 
-test('fechamento exige contexto da grade e rótulo com palavra inteira', () => {
-  const { grid, card } = gridTree();
-  const isDismiss = gridCtx.isDismissThumbsButton;
-  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Fechar' } })), false, 'fora da grade');
-  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Fechar' }, parent: grid })), true);
-  assert.equal(isDismiss(new FakeElement('button', { attrs: { title: 'Minimize' }, parent: grid })), true);
-  assert.equal(isDismiss(new FakeElement('button', { classes: ['ytp-grid-close-button'], parent: grid })), true);
-  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Closet tour' }, parent: grid })), false);
-  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Hideout' }, parent: grid })), false);
-  assert.equal(isDismiss(new FakeElement('button', { text: 'Close Encounters', parent: grid })), false, 'textContent é ignorado');
-  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Fechar' }, parent: card })), false, 'dentro de cartão');
-  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-expanded': 'false' }, parent: grid })), false);
+// Classes reais do #movie_player capturadas no Firefox em 2026-12-09 (interface "delhi-modern").
+const CAPTURED_PLAYER_CLASSES = {
+  closed: 'html5-video-player ytp-transparent ytp-grid-scrollable ytp-delhi-modern ytp-fullscreen-grid-peeking ytp-full-bleed-player ytp-fullscreen ytp-large-width-mode playing-mode ytp-autohide',
+  open: 'html5-video-player ytp-transparent ytp-grid-scrollable ytp-delhi-modern ytp-full-bleed-player ytp-fullscreen ytp-large-width-mode playing-mode ytp-fullscreen-grid-active',
+  openScrolling: 'html5-video-player ytp-grid-scrollable ytp-fullscreen ytp-fullscreen-grid-active ytp-grid-scrolling',
+  closedAfterScrolling: 'html5-video-player ytp-grid-scrollable ytp-fullscreen ytp-grid-scrolling ytp-fullscreen-grid-peeking',
+  otherInterface: 'html5-video-player ytp-fullscreen ytp-grid-scrollable ytp-grid-scrolling'
+};
+const playerWithClasses = classes => new FakeElement('div', { classes: classes.split(' ') });
+
+test('estado nativo da grade é lido pelas classes reais do player', () => {
+  const read = gridCtx.readNativeGridOpen;
+  assert.equal(read(playerWithClasses(CAPTURED_PLAYER_CLASSES.closed)), false);
+  assert.equal(read(playerWithClasses(CAPTURED_PLAYER_CLASSES.open)), true);
+  assert.equal(read(playerWithClasses(CAPTURED_PLAYER_CLASSES.openScrolling)), true);
+  assert.equal(read(playerWithClasses(CAPTURED_PLAYER_CLASSES.closedAfterScrolling)), false, 'ytp-grid-scrolling persiste após fechar');
+  assert.equal(read(playerWithClasses(CAPTURED_PLAYER_CLASSES.otherInterface)), null, 'sem as classes: usa a reserva');
+  assert.equal(read(null), null);
 });
 
-test('alternância reconhece só o botão de expansão ou o rótulo "mais vídeos"', () => {
+test('fechamento (reserva) é reconhecido só pela classe, em qualquer idioma', () => {
   const { grid, card } = gridTree();
+  const isDismiss = gridCtx.isDismissThumbsButton;
+  assert.equal(isDismiss(new FakeElement('button', { classes: ['ytp-grid-close-button'] })), false, 'fora da grade');
+  assert.equal(isDismiss(new FakeElement('button', { classes: ['ytp-grid-close-button'], parent: grid })), true);
+  assert.equal(isDismiss(new FakeElement('button', { classes: ['ytp-dismiss'], parent: grid })), true);
+  assert.equal(isDismiss(new FakeElement('button', { classes: ['ytp-closet-tour'], parent: grid })), false, 'palavra parcial');
+  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Fechar' }, parent: grid })), false, 'rótulos não são usados');
+  assert.equal(isDismiss(new FakeElement('button', { attrs: { 'aria-label': 'Ocultar vídeos' }, parent: grid })), false);
+  assert.equal(isDismiss(new FakeElement('button', { classes: ['ytp-close'], parent: card })), false, 'dentro de cartão');
+  const svgLike = new FakeElement('button', { classes: ['ytp-grid-close-button'], parent: grid });
+  Object.defineProperty(svgLike, 'className', { get: () => ({ baseVal: 'ytp-grid-close-button' }) });
+  assert.equal(isDismiss(svgLike), true, 'classe lida pelo atributo, compatível com SVGAnimatedString');
+});
+
+test('alternância (reserva) reconhece só o botão de expansão pela classe', () => {
+  const { card } = gridTree();
   const getToggle = gridCtx.getMoreVideosButton;
-  const expand = new FakeElement('button', { classes: ['ytp-fullscreen-grid-expand-button'] });
-  const labeled = new FakeElement('button', { attrs: { 'aria-label': 'Mostrar mais vídeos' } });
-  const english = new FakeElement('div', { attrs: { role: 'button' }, text: 'More videos' });
+  // Atributos reais do botão com a grade aberta: o rótulo muda, a classe não.
+  const expand = new FakeElement('button', {
+    classes: ['ytp-fullscreen-grid-expand-button', 'ytp-button'],
+    attrs: { 'aria-label': 'Ocultar vídeos', title: 'Mais vídeos (v)', 'data-title-no-tooltip': 'Ocultar vídeos' }
+  });
   const icon = new FakeElement('span', { parent: expand });
   assert.equal(getToggle(expand), expand);
   assert.equal(getToggle(icon), expand, 'clique em filho do botão');
-  assert.equal(getToggle(labeled), labeled);
-  assert.equal(getToggle(english), english);
-  assert.equal(getToggle(new FakeElement('button', { attrs: { 'aria-label': 'Fechar' }, parent: grid })), null, 'botão genérico da grade');
-  assert.equal(getToggle(new FakeElement('button', { text: 'mais vídeos', parent: card })), null, 'cartão de vídeo');
+  assert.equal(getToggle(new FakeElement('button', { attrs: { 'aria-label': 'Mais vídeos' } })), null, 'rótulo sem a classe');
+  assert.equal(getToggle(new FakeElement('button', { attrs: { title: 'More videos' } })), null);
+  assert.equal(getToggle(new FakeElement('button', { text: 'Mais vídeos' })), null);
+  const inCard = new FakeElement('span', { classes: ['ytp-fullscreen-grid-expand-button'], parent: card });
+  assert.equal(getToggle(inCard), null, 'cartão de vídeo');
 });
 
 test('clique no botão de fechar encerra o modo sem passar pela alternância', () => {
   const { grid } = gridTree();
-  const closeButton = new FakeElement('button', { attrs: { 'aria-label': 'Fechar' }, parent: grid });
+  const closeButton = new FakeElement('button', { classes: ['ytp-grid-close-button'], parent: grid });
   const calls = { reset: 0, nextFrame: 0 };
   const ctx = load({
     consts: [...gridConsts, 'THUMBS_STATE'],
     vars: { fullscreenThumbsState: 'active' },
-    functions: ['getControlLabel', 'getMoreVideosButton', 'isDismissThumbsButton', 'handleDocumentClick'],
+    functions: ['readNativeGridOpen', 'getMoreVideosButton', 'isDismissThumbsButton', 'handleDocumentClick'],
     globals: {
       Element: FakeElement,
       getEventTargetElement: () => closeButton,
       isFromSettingsUi: () => false,
-      getPlayerFromEvent: () => ({}),
+      getPlayerFromEvent: () => playerWithClasses(CAPTURED_PLAYER_CLASSES.otherInterface),
       getCurrentPlayer: () => ({}),
       isPlayerFullscreen: () => true,
       resetFullscreenThumbsMode() { calls.reset++; },
@@ -608,15 +684,130 @@ test('clique no botão de fechar encerra o modo sem passar pela alternância', (
   assert.deepEqual(calls, { reset: 1, nextFrame: 0 });
 });
 
+function runFallbackClick(target, { state = 'volume', playerClasses = CAPTURED_PLAYER_CLASSES.otherInterface } = {}) {
+  const calls = { reset: 0, activate: 0 };
+  const ctx = load({
+    consts: [...gridConsts, 'THUMBS_STATE'],
+    vars: { fullscreenThumbsState: state },
+    functions: ['readNativeGridOpen', 'getMoreVideosButton', 'isDismissThumbsButton', 'handleDocumentClick'],
+    globals: {
+      Element: FakeElement,
+      getEventTargetElement: () => target,
+      isFromSettingsUi: () => false,
+      getPlayerFromEvent: () => playerWithClasses(playerClasses),
+      getCurrentPlayer: () => null,
+      isPlayerFullscreen: () => true,
+      resetFullscreenThumbsMode() { calls.reset++; },
+      activateFullscreenThumbsMode() { calls.activate++; },
+      withFullscreenPlayerNextFrame() {}
+    }
+  });
+  ctx.handleDocumentClick({});
+  return calls;
+}
+
+test('reserva: o botão de expansão alterna o modo sem depender de aria-expanded', () => {
+  const expand = new FakeElement('button', { classes: ['ytp-fullscreen-grid-expand-button'] });
+  assert.deepEqual(runFallbackClick(expand, { state: 'volume' }), { reset: 0, activate: 1 });
+  assert.deepEqual(runFallbackClick(expand, { state: 'active' }), { reset: 1, activate: 0 });
+});
+
+test('com estado nativo disponível, cliques não alteram o modo do userscript', () => {
+  const expand = new FakeElement('button', { classes: ['ytp-fullscreen-grid-expand-button'] });
+  for (const playerClasses of [CAPTURED_PLAYER_CLASSES.open, CAPTURED_PLAYER_CLASSES.closed]) {
+    assert.deepEqual(runFallbackClick(expand, { playerClasses }), { reset: 0, activate: 0 });
+  }
+});
+
+function makeResolveContext({ state = 'volume', classes, visible = false, activatedAt = 0, now = 1000 }) {
+  const ctx = load({
+    consts: ['THUMBS_STATE', 'THUMBS_OPEN_TIMEOUT_MS', 'THUMBS_EXIT_CHECK_DELAY_MS', 'GRID_OPEN_CLASS', 'GRID_CLOSED_CLASS'],
+    vars: {
+      fullscreenThumbsState: state, fullscreenThumbsActivatedAt: activatedAt, fullscreenThumbsOpeningTimer: null,
+      fullscreenThumbsSyncTimer: null, fullscreenThumbsSyncFrame: null,
+      fullscreenThumbsObserver: null, fullscreenThumbsObservedPlayer: null
+    },
+    functions: ['readNativeGridOpen', 'isThumbsOpeningTimedOut', 'cancelThumbsOpeningTimeout', 'markFullscreenThumbsActive',
+      'resetFullscreenThumbsMode', 'resolveThumbsWheelMode'],
+    globals: {
+      Date: { now: () => now },
+      clearTimeout() {}, cancelAnimationFrame() {},
+      isPlayerFullscreen: () => true,
+      hasAnyVisibleThumbsShelf: () => visible,
+      scheduleFullscreenThumbsSync() {}
+    }
+  });
+  return { ctx, player: playerWithClasses(classes) };
+}
+
+test('roda segue o estado nativo: grade aberta → thumbnails, fechada → volume', () => {
+  for (const [classes, expected] of [
+    [CAPTURED_PLAYER_CLASSES.open, true], [CAPTURED_PLAYER_CLASSES.openScrolling, true],
+    [CAPTURED_PLAYER_CLASSES.closed, false], [CAPTURED_PLAYER_CLASSES.closedAfterScrolling, false]
+  ]) {
+    const { ctx, player } = makeResolveContext({ classes });
+    assert.equal(ctx.resolveThumbsWheelMode(player), expected, classes);
+  }
+});
+
+test('grade fechada em peeking com cartões visíveis devolve a roda ao volume e limpa a reserva', () => {
+  const { ctx, player } = makeResolveContext({ state: 'active', classes: CAPTURED_PLAYER_CLASSES.closedAfterScrolling, visible: true });
+  assert.equal(ctx.resolveThumbsWheelMode(player), false);
+  assert.equal(ctx.__get('fullscreenThumbsState'), 'volume');
+});
+
+test('sem classes nativas, a reserva continua valendo', () => {
+  const idle = makeResolveContext({ classes: CAPTURED_PLAYER_CLASSES.otherInterface });
+  assert.equal(idle.ctx.resolveThumbsWheelMode(idle.player), false);
+  const active = makeResolveContext({ state: 'active', classes: CAPTURED_PLAYER_CLASSES.otherInterface });
+  assert.equal(active.ctx.resolveThumbsWheelMode(active.player), true);
+  const opening = makeResolveContext({ state: 'opening', classes: CAPTURED_PLAYER_CLASSES.otherInterface, visible: true, activatedAt: 900 });
+  assert.equal(opening.ctx.resolveThumbsWheelMode(opening.player), true);
+  assert.equal(opening.ctx.__get('fullscreenThumbsState'), 'active');
+});
+
+test('tecla V só é tratada pelo userscript quando não há estado nativo', () => {
+  for (const [classes, expectedActivations] of [[CAPTURED_PLAYER_CLASSES.closed, 0], [CAPTURED_PLAYER_CLASSES.otherInterface, 1]]) {
+    let activations = 0;
+    const ctx = load({
+      consts: ['THUMBS_STATE', 'GRID_OPEN_CLASS', 'GRID_CLOSED_CLASS'],
+      vars: { fullscreenThumbsState: 'volume' },
+      functions: ['readNativeGridOpen', 'handleFullscreenThumbsShortcut'],
+      globals: {
+        Element: FakeElement,
+        isFromSettingsUi: () => false,
+        getCurrentPlayer: () => playerWithClasses(classes),
+        isPlayerFullscreen: () => true,
+        resetFullscreenThumbsMode() {},
+        activateFullscreenThumbsMode() { activations++; }
+      }
+    });
+    ctx.handleFullscreenThumbsShortcut({ key: 'v', target: new FakeElement('body') });
+    assert.equal(activations, expectedActivations, classes);
+  }
+});
+
+test('sem cartões, classes de rolagem da grade não indicam grade visível', () => {
+  const ctx = load({
+    consts: ['THUMB_CARD_SELECTOR', 'THUMBS_STATE'],
+    vars: { fullscreenThumbsState: 'opening' },
+    functions: ['hasAnyVisibleThumbsShelf']
+  });
+  const player = playerWithClasses(CAPTURED_PLAYER_CLASSES.closedAfterScrolling);
+  player.querySelectorAll = () => [];
+  assert.equal(ctx.hasAnyVisibleThumbsShelf(player), false);
+});
+
 test('cliques no modal de configurações são ignorados pela lógica da grade', () => {
   const calls = { reset: 0, nextFrame: 0 };
   const ctx = load({
     consts: [...gridConsts, 'THUMBS_STATE'],
     vars: { fullscreenThumbsState: 'active' },
-    functions: ['getControlLabel', 'getMoreVideosButton', 'isDismissThumbsButton', 'handleDocumentClick'],
+    functions: ['readNativeGridOpen', 'getMoreVideosButton', 'isDismissThumbsButton', 'handleDocumentClick'],
     globals: {
       Element: FakeElement,
       getEventTargetElement: () => new FakeElement('div', { attrs: { id: 'vm-youtube-settings' } }),
+      readNativeGridOpen: () => null,
       isFromSettingsUi: () => true,
       getPlayerFromEvent: () => ({}),
       getCurrentPlayer: () => ({}),
@@ -671,6 +862,66 @@ test('prazo de abertura é cancelado ao ativar ou encerrar o modo', () => {
     assert.equal(timers.size, 0, action);
     assert.equal(ctx.__get('fullscreenThumbsOpeningTimer'), null, action);
   }
+});
+
+test('OPENING sem grade visível volta a VOLUME quando o prazo vence (sincronização real)', () => {
+  let now = 1000;
+  const timers = new Map();
+  let nextId = 1;
+  const ctx = load({
+    consts: ['THUMBS_STATE', 'THUMBS_OPEN_TIMEOUT_MS', 'THUMBS_EXIT_CHECK_DELAY_MS'],
+    vars: {
+      fullscreenThumbsState: 'opening', fullscreenThumbsActivatedAt: 1000, fullscreenThumbsOpeningTimer: null,
+      fullscreenThumbsSyncTimer: null, fullscreenThumbsSyncFrame: null,
+      fullscreenThumbsObserver: null, fullscreenThumbsObservedPlayer: null
+    },
+    functions: ['isThumbsOpeningTimedOut', 'cancelThumbsOpeningTimeout', 'scheduleThumbsOpeningTimeout',
+      'markFullscreenThumbsActive', 'resetFullscreenThumbsMode', 'syncFullscreenThumbsState'],
+    globals: {
+      Date: { now: () => now },
+      setTimeout(callback, delay) { const id = nextId++; timers.set(id, { callback, delay }); return id; },
+      clearTimeout(id) { timers.delete(id); },
+      cancelAnimationFrame() {},
+      getCurrentPlayer: () => ({}),
+      isPlayerFullscreen: () => true,
+      hasAnyVisibleThumbsShelf: () => false
+    }
+  });
+  ctx.scheduleThumbsOpeningTimeout();
+  ctx.syncFullscreenThumbsState();
+  assert.equal(ctx.__get('fullscreenThumbsState'), 'opening', 'antes do prazo continua abrindo');
+  const [{ callback, delay }] = timers.values();
+  now += delay;
+  callback();
+  assert.equal(ctx.__get('fullscreenThumbsState'), 'volume');
+  assert.equal(ctx.__get('fullscreenThumbsOpeningTimer'), null);
+});
+
+test('OPENING com grade visível passa a ACTIVE e cancela o prazo', () => {
+  const timers = new Map();
+  const ctx = load({
+    consts: ['THUMBS_STATE', 'THUMBS_OPEN_TIMEOUT_MS', 'THUMBS_EXIT_CHECK_DELAY_MS'],
+    vars: {
+      fullscreenThumbsState: 'opening', fullscreenThumbsActivatedAt: 1000, fullscreenThumbsOpeningTimer: null,
+      fullscreenThumbsSyncTimer: null, fullscreenThumbsSyncFrame: null,
+      fullscreenThumbsObserver: null, fullscreenThumbsObservedPlayer: null
+    },
+    functions: ['isThumbsOpeningTimedOut', 'cancelThumbsOpeningTimeout', 'scheduleThumbsOpeningTimeout',
+      'markFullscreenThumbsActive', 'resetFullscreenThumbsMode', 'syncFullscreenThumbsState'],
+    globals: {
+      Date: { now: () => 1100 },
+      setTimeout(callback) { timers.set(1, callback); return 1; },
+      clearTimeout(id) { timers.delete(id); },
+      cancelAnimationFrame() {},
+      getCurrentPlayer: () => ({}),
+      isPlayerFullscreen: () => true,
+      hasAnyVisibleThumbsShelf: () => true
+    }
+  });
+  ctx.scheduleThumbsOpeningTimeout();
+  ctx.syncFullscreenThumbsState();
+  assert.equal(ctx.__get('fullscreenThumbsState'), 'active');
+  assert.equal(timers.size, 0);
 });
 
 // --- Seleção do player -----------------------------------------------------------
@@ -792,6 +1043,9 @@ test('ícone do indicador reflete mudo e faixa de volume', () => {
   assert.equal(ctx.getVolumeIcon(0, false), '🔇');
   assert.equal(ctx.getVolumeIcon(49, false), '🔉');
   assert.equal(ctx.getVolumeIcon(50, false), '🔊');
+  assert.equal(ctx.getVolumeIcon(30, null), '🔉', 'mudo desconhecido segue a faixa de volume');
+  assert.equal(ctx.getVolumeIcon(80, null), '🔊');
+  assert.equal(ctx.getVolumeIcon(0, null), '🔇');
 });
 
 // --- Volume padrão automático ("opção A": temporário, não persistente) -------------
@@ -803,7 +1057,7 @@ test('volume padrão automático altera só o player e não persiste a preferên
   const ctx = load({
     consts: ['DEFAULT_VOLUME_MAX_ATTEMPTS', 'DEFAULT_VOLUME_RETRY_MS', 'DEFAULT_VOLUME_TOLERANCE'],
     vars: { defaultVolumeRetryTimer: null, defaultVolumeToken: 4, lastDefaultVideoId: null },
-    functions: ['isUsablePlayer', 'applyDefaultVolume'],
+    functions: ['isUsablePlayer', 'trySetPlayerVolume', 'applyDefaultVolume'],
     globals: {
       getVideoId: () => 'video-A',
       settings: { enableDefaultVolume: true, defaultVolume: 42 },
@@ -830,7 +1084,7 @@ test('volume padrão automático respeita o token e o limite de tentativas', () 
   const ctx = load({
     consts: ['DEFAULT_VOLUME_MAX_ATTEMPTS', 'DEFAULT_VOLUME_RETRY_MS', 'DEFAULT_VOLUME_TOLERANCE'],
     vars: { defaultVolumeRetryTimer: null, defaultVolumeToken: 2, lastDefaultVideoId: null },
-    functions: ['isUsablePlayer', 'applyDefaultVolume'],
+    functions: ['isUsablePlayer', 'trySetPlayerVolume', 'applyDefaultVolume'],
     globals: {
       getVideoId: () => 'video-B',
       settings: { enableDefaultVolume: true, defaultVolume: 42 },

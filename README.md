@@ -43,13 +43,13 @@ Com o ponteiro sobre o player, a roda controla apenas o volume: nos limites de 0
 
 Quando o player está em tela cheia:
 
-- Use o botão "Mostrar mais vídeos" ou pressione `V` para alternar para a navegação das thumbnails.
-- Nesse estado, a roda do mouse permanece sob controle do YouTube e navega pela grade.
-- Pressionar `V` novamente ou fechar a grade restaura o controle de volume.
-- `Esc` encerra o estado de navegação do userscript; o YouTube ainda pode tratar a tecla de acordo com o comportamento nativo da interface.
-- Quando os cartões de vídeo deixam de estar visíveis, o userscript retorna automaticamente ao controle de volume.
+- Com a grade "Mais vídeos" aberta, a roda do mouse fica sob controle do YouTube e navega pela grade.
+- Com a grade fechada, a roda volta a controlar o volume imediatamente.
+- Não importa como a grade foi aberta ou fechada: botão "Mais vídeos", tecla `V`, rolagem ou `Esc`.
 
-A presença de elementos da grade no DOM, por si só, não ativa o modo de thumbnails. A ativação é explícita, pelo botão ou atalho. Botões de fechar/minimizar da grade são reconhecidos pelo rótulo acessível (`aria-label`, `title`) ou pela classe, nunca pelo título dos vídeos exibidos.
+O userscript lê o estado da grade pelas classes que o próprio player aplica (`ytp-fullscreen-grid-active` com a grade aberta e `ytp-fullscreen-grid-peeking` com ela fechada), então o comportamento não depende do idioma do YouTube. Os cartões da grade ficam no DOM mesmo com ela fechada e a primeira fileira aparece na borda da tela, por isso a simples presença deles não é usada como sinal.
+
+Se uma versão futura (ou experimental) do YouTube deixar de aplicar essas classes, entra uma detecção de reserva: o botão de expansão (reconhecido pela classe) ou a tecla `V` alternam o modo de thumbnails, `Esc` o encerra e ele também é encerrado quando os cartões deixam de estar visíveis. A reserva também não usa rótulos nem texto visível.
 
 ### Configurações
 

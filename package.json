@@ -1,6 +1,6 @@
 {
   "name": "youtube-volume-control-on-scroll",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "private": true,
   "description": "Validações locais do userscript YouTube Volume Control on Scroll",
   "license": "MIT",

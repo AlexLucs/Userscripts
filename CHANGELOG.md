@@ -5,6 +5,27 @@ O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachange
 
 ## [Não publicado]
 
+## [1.9.2] - 2026-12-09
+
+### Alterado (grade "Mais vídeos" em tela cheia)
+- O estado da grade passou a ser lido diretamente das classes do player, confirmadas no DOM real: `ytp-fullscreen-grid-active` (aberta) e `ytp-fullscreen-grid-peeking` (fechada). A roda segue esse estado a cada evento, qualquer que seja a forma de abrir ou fechar a grade (botão, tecla `V`, rolagem, `Esc`), e o funcionamento não depende do idioma do YouTube.
+- Com o estado nativo disponível, cliques e a tecla `V` não alteram mais o modo do userscript (o YouTube trata a tecla `V` sozinho), e o modo de reserva é limpo.
+- A detecção por cliques, tecla `V`, `MutationObserver` e visibilidade dos cartões passou a ser apenas reserva, usada quando o player não expõe essas classes (outras interfaces do YouTube).
+- A reserva também deixou de depender do idioma: o botão de expansão e os de fechar são reconhecidos só pela classe; rótulos (`aria-label`, `title`) e texto visível não são mais usados.
+
+### Corrigido
+- O botão de expansão não expõe `aria-expanded`; a reserva passou a alternar o modo a cada clique, e o código que dependia desse atributo foi removido (o `MutationObserver` também deixou de observá-lo).
+- A reserva deixou de tratar `ytp-grid-scrolling`, `ytp-grid-scrollable` e `ytp-fullscreen-grid-peeking` como sinal de grade aberta; essas classes aparecem também com a grade fechada.
+- A classe dos botões de fechar da grade é lida pelo atributo `class`, o que também funciona quando `className` não é uma string (elementos SVG).
+
+### Alterado (volume)
+- Novo auxiliar `trySetPlayerVolume()`, usado por `handleWheel()` e `applyDefaultVolume()`: aplica o volume e lê a confirmação, distinguindo falha de `setVolume()` (`applied: false`) de aplicação sem confirmação (`confirmedVolume: null`). Cada chamador continua decidindo o comportamento.
+- O estado de mudo desconhecido (`null`) é repassado até o indicador; nesse caso o ícone segue apenas a faixa de volume. A exibição não muda.
+
+### Testes
+- Transição real OPENING → VOLUME quando o prazo vence sem grade visível e OPENING → ACTIVE com grade visível, sequência irregular de touchpad, os três resultados de `trySetPlayerVolume()`, ícone com mudo desconhecido, classe de botão em formato SVG e amostras reais de `yt-player-volume` (formato confirmado: `data` como string JSON nos dois armazenamentos).
+- Classes reais do player em 5 estados capturados no Firefox (fechada, aberta, rolando, fechada após rolar e interface sem as classes), atributos reais do botão de expansão ("Mais vídeos"/"Ocultar vídeos"), roda seguindo o estado nativo, grade fechada em peeking com cartões visíveis, reserva por botão sem `aria-expanded` e tecla `V` ignorada quando há estado nativo.
+
 ## [1.9.1] - 2026-12-09
 
 ### Corrigido

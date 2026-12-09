@@ -3,7 +3,7 @@
 Documento de contexto técnico do projeto: o que é, como está organizado, quais decisões já foram tomadas e o que ainda precisa ser verificado. Serve de ponto de partida para retomar o trabalho (por uma pessoa ou por uma IA) sem reler todo o histórico.
 
 - **Repositório:** https://github.com/AlexLucs/Userscripts
-- **Versão atual:** 1.9.1 (2026-12-09)
+- **Versão atual:** 1.9.2 (2026-12-09)
 - **Arquivo distribuído:** `youtube-volume.user.js` (userscript único, sem dependências)
 - **Ambiente validado manualmente:** Firefox + Violentmonkey
 - **Idioma:** interface, comentários e documentação em português do Brasil; a descrição do cabeçalho do userscript fica em inglês.
@@ -34,7 +34,7 @@ LICENSE                        MIT
 | Configurações padrão e constantes | `SETTING_SPECS` (fonte única de padrões, limites, passos e unidades), seletores, tempos e limiares nomeados |
 | Armazenamento das configurações | `normalizeSettingValue`, `normalizeSettings`, `loadSettings`, `saveSettings` (GM_getValue/GM_setValue) |
 | Seleção do player | `findFullscreenPlayer`, `findPrimaryPlayer`, `getCurrentPlayer` (com cache), `getPlayerFromEvent` |
-| Grade de thumbnails em tela cheia | Máquina de estados `VOLUME → OPENING → ACTIVE`, `MutationObserver`, `handleDocumentClick`, atalho `V` |
+| Grade de thumbnails em tela cheia | Estado nativo por classe (`readNativeGridOpen`); reserva com máquina de estados `VOLUME → OPENING → ACTIVE`, `MutationObserver`, `handleDocumentClick`, atalho `V` |
 | Utilitários de DOM | `createEl`, `setImportantStyles`, `focusElement`, `getSettingsMountRoot` |
 | Interface de configurações | Modal em Shadow DOM fechado; editor numérico flutuante fora do shadow |
 | Interação manual de volume | `markManualVolumeInteraction`, `handleUserVolumeInteraction` |
@@ -49,12 +49,12 @@ LICENSE                        MIT
 1. **Sobre o player, a roda é do volume.** O evento é consumido quando: o volume mudou e foi confirmado; `setVolume()` foi aceito mas a confirmação falhou (sem persistir); o gesto de touchpad ainda não completou um passo; ou o volume está no limite. Só é devolvido ao navegador quando `setVolume()` falha ou o volume reportado não muda, quando o modo de thumbnails está ativo, ou em rolagens horizontais/com modificadores.
 2. **Limites de 0%/100% (desde a 1.9.1):** o evento é sempre consumido, o volume fica no limite e o indicador aparece, com ou sem tela cheia. Na 1.8.0–1.9.0 a página rolava fora da tela cheia; o comportamento foi trocado a pedido do usuário.
 3. **Volume padrão automático = "opção A".** O valor é aplicado só ao player em memória e nunca grava `yt-player-volume`. Assim, desativar o recurso devolve o usuário à preferência que o YouTube já guardava. A alternativa descartada (B) gravaria o padrão na preferência nativa.
-4. **`yt-player-volume` é tratado como estrutura interna e instável.** Só registros já existentes com envelope `{ data, ... }` e `data` com `volume` numérico 0–100 (e `muted` booleano, se presente) são atualizados; campos desconhecidos são preservados; registros ausentes não são criados; formatos desconhecidos geram um aviso por armazenamento e não são sobrescritos.
-5. **O modo de thumbnails é ativado explicitamente** (botão "Mais vídeos" ou tecla `V`); a mera presença da grade no DOM não muda o comportamento da roda.
-6. **Fechamento antes de alternância** no clique, e detecção por rótulo acessível ou classe com limite de palavra, nunca por `textContent` (que contém títulos de vídeos).
-7. **Isolamento da interface:** Shadow DOM `closed`, estilos com `!important` via `setProperty`, nenhum `innerHTML`. O editor numérico fica fora do shadow para receber dígitos sem acionar atalhos do YouTube. Eventos de teclado, ponteiro, clique e roda do modal e do editor param no host/editor (`SETTINGS_ISOLATED_POINTER_EVENTS`), e os handlers globais ignoram eventos vindos da interface (`isFromSettingsUi`).
+4. **`yt-player-volume` é tratado como estrutura interna e instável.** Só registros já existentes com envelope `{ data, ... }` e `data` com `volume` numérico 0–100 (e `muted` booleano, se presente) são atualizados; campos desconhecidos são preservados; registros ausentes não são criados; formatos desconhecidos geram um aviso por armazenamento e não são sobrescritos. **Formato confirmado com amostras reais (2026-12-09):** nos dois armazenamentos `data` é string JSON `{"volume":15,"muted":false}`; o `localStorage` tem `expiration = creation + 30 dias` e o `sessionStorage` não tem `expiration`. As amostras viraram teste de regressão.
+5. **Estado da grade lido das classes do player (desde a 1.9.2).** `ytp-fullscreen-grid-active` = aberta, `ytp-fullscreen-grid-peeking` = fechada; `resolveThumbsWheelMode()` lê as classes a cada evento wheel, então botão, `V`, rolagem e `Esc` são refletidos sem rastreamento próprio. Não usar a presença ou visibilidade dos cartões como sinal: eles ficam no DOM com a grade fechada e a primeira fileira aparece na tela ("peeking"). `ytp-grid-scrolling`/`ytp-grid-scrollable` também não servem: aparecem com a grade fechada.
+6. **Independência de idioma.** Nenhuma detecção usa rótulos (`aria-label`, `title`) ou texto visível. **Reserva** (player sem as classes de estado): o botão de expansão (`.ytp-fullscreen-grid-expand-button`) alterna o modo a cada clique (o botão não expõe `aria-expanded`), botões de fechar são reconhecidos só por classe com limite de palavra (lida pelo atributo `class`), `V` alterna, `Esc` encerra, e há encerramento por prazo e por cartões não visíveis.
+7. **Isolamento da interface:** Shadow DOM `closed`, montado em `document.fullscreenElement` (no YouTube, o `<html>`) ou no `body`, estilos com `!important` via `setProperty`, nenhum `innerHTML`. O editor numérico fica fora do shadow para receber dígitos sem acionar atalhos do YouTube. Eventos de teclado, ponteiro, clique e roda do modal e do editor param no host/editor (`SETTINGS_ISOLATED_POINTER_EVENTS`), e os handlers globais ignoram eventos vindos da interface (`isFromSettingsUi`).
 8. **Distribuição pelo branch `release`.** `@updateURL`/`@downloadURL` apontam para `release`; `main` é desenvolvimento. O branch é atualizado só pelo CI, quando a versão muda, sempre por fast-forward.
-9. **Estados desconhecidos não viram valores confirmados.** `readPlayerMuted()` retorna `true`/`false`/`null`; volume sem confirmação não é persistido; mudo desconhecido preserva o `muted` gravado. Convenção: `boolean` para estado confirmado, `null` para desconhecido, enum (`VOLUME_WRITE_RESULT`) para resultados com mais de duas possibilidades.
+9. **Estados desconhecidos não viram valores confirmados.** `readPlayerMuted()` retorna `true`/`false`/`null`; `trySetPlayerVolume()` retorna `{ applied, confirmedVolume }` (falha de `setVolume()` ≠ aplicação sem confirmação), e os chamadores decidem o comportamento; volume sem confirmação não é persistido; mudo desconhecido preserva o `muted` gravado e, no indicador, faz o ícone seguir só o volume. Convenção: `boolean` para estado confirmado, `null` para desconhecido, enum (`VOLUME_WRITE_RESULT`) para resultados com mais de duas possibilidades.
 
 ## Itens avaliados e não adotados (revisão externa da 1.9.0)
 
@@ -62,6 +62,16 @@ LICENSE                        MIT
 - Testes automatizados com Firefox + Violentmonkey: custo alto; a lista de verificação manual cobre por ora.
 - Otimizar a revalidação do player: `handleWheel` usa `getPlayerFromEvent()`, não `getCurrentPlayer()`; custo desprezível.
 - Restringir o `MutationObserver` a contêineres da grade: arriscado sem testes reais; o observer só fica ativo com a grade aberta.
+- (Revisão da 1.9.1) Ícone próprio para mudo desconhecido: informaria menos que o ícone pela faixa de volume; helper de eventos adicional (já existem `getEventPath()`/`isFromSettingsUi()`); reorganizar o CSS; tornar as constantes da roda configuráveis.
+
+## DOM real observado (Firefox, 2026-12-09, interface experimental "delhi-modern")
+
+- Em tela cheia, `document.fullscreenElement` é o `<html>`; o player é reconhecido pela classe `ytp-fullscreen`.
+- Classes do `#movie_player`: grade fechada → `ytp-fullscreen-grid-peeking`; aberta → `ytp-fullscreen-grid-active`; `ytp-grid-scrollable` sempre presente; `ytp-grid-scrolling` persiste depois de fechar.
+- Único controle da grade: `button.ytp-fullscreen-grid-expand-button.ytp-button`, com `aria-label`/`data-title-no-tooltip` "Mais vídeos" ↔ "Ocultar vídeos", `title` fixo "Mais vídeos (v)" e sem `aria-expanded`. Não há botão de fechar separado.
+- Cartões: `a.ytp-modern-videowall-still.ytp-suggestion-set`, 12 no DOM também com a grade fechada.
+- Fechar a grade rolando para cima devolvia a roda ao volume já na 1.9.1 (testado pelo usuário).
+- Método de captura: snapshot, por atalho de teclado, das classes do `#movie_player`, de `document.fullscreenElement` e dos atributos (`class`, `role`, `aria-label`, `title`, `data-title-no-tooltip`, `aria-expanded`) dos botões da grade, sem ler texto dos cartões. Repetir em cada estado (fechada, aberta, rolando, fechada pelo botão, aberta pela `V`) para validar outra interface.
 
 ## Constantes ajustáveis
 
@@ -72,7 +82,7 @@ LICENSE                        MIT
 | `WHEEL_IDLE_RESET_MS` | 200 | Pausa que descarta o acúmulo |
 | `PERSIST_DEBOUNCE_MS` | 300 | Agrupamento da gravação em `yt-player-volume` |
 | `DEFAULT_VOLUME_MAX_ATTEMPTS` / `_RETRY_MS` | 30 / 250 | ~7,5 s de tentativas por vídeo |
-| `THUMBS_OPEN_TIMEOUT_MS` | 5000 | Desiste do estado OPENING se a grade não aparecer (verificação agendada própria) |
+| `THUMBS_OPEN_TIMEOUT_MS` | 5000 | Reserva: desiste do estado OPENING se a grade não aparecer (verificação agendada própria) |
 | `THUMBS_EXIT_CHECK_DELAY_MS` | 160 | Atraso da revalidação da grade |
 
 ## Testes
@@ -90,11 +100,11 @@ LICENSE                        MIT
 
 ## Pendências e pontos a verificar manualmente
 
-- [ ] Confirmar que o job `release` publicou a `v1.9.1` (branch `release`, tag e GitHub Release). Se falhar por permissão, liberar "Read and write permissions" para workflows nas configurações do repositório ou ajustar regras de proteção do branch `release`.
+- [ ] Confirmar que o job `release` publicou a `v1.9.2` (branch `release`, tag e GitHub Release). Se falhar por permissão, liberar "Read and write permissions" para workflows nas configurações do repositório ou ajustar regras de proteção do branch `release`.
 - [ ] Testar no Firefox: em 0% e 100% a página não rola com o ponteiro sobre o vídeo e volta a rolar com o ponteiro fora do player.
-- [ ] Calibrar `WHEEL_NOTCH_MIN_PIXELS`/`WHEEL_PIXELS_PER_STEP` no Firefox com mouse e touchpad; o Firefox pode reportar a roda em pixels (≈48 px/clique) ou linhas.
+- [ ] Avaliar no Firefox o touchpad (deltas pequenos e variáveis) antes de mudar `WHEEL_PIXELS_PER_STEP`. Rodas convencionais não são problema: eventos em linhas ou com |deltaY| ≥ 30 px (inclusive os ≈48 px/clique do Firefox) já contam como um passo imediato.
+- [ ] Testar em tela cheia a 1.9.2: abrir e fechar a grade por botão, `V`, rolagem e `Esc`, e conferir que a roda alterna entre grade e volume de acordo (idioma não importa mais).
 - [ ] Confirmar que os atalhos do YouTube escutam o teclado na fase de bolha; se usarem captura, o `stopPropagation()` no host do modal não basta.
-- [ ] Confirmar o formato real de `yt-player-volume` no `localStorage` e no `sessionStorage` com amostras do navegador e, se necessário, endurecer `isRecognizedVolumeData()` (item I3 da revisão externa, aplicado parcialmente).
 - [ ] Testar em tela cheia: abrir o modal, rolar e clicar nele sem afetar o vídeo.
-- [ ] Confirmar que a grade continua sendo detectada como fechada sem observar `style` (o `MutationObserver` deixou de acompanhar esse atributo).
+- [ ] Se algum usuário relatar a grade sem as classes `ytp-fullscreen-grid-active`/`-peeking` (outra interface), capturar o DOM e validar a reserva (o `MutationObserver` dela não observa `style`).
 - [ ] Datas das versões anteriores à 1.9.0 podem ser recuperadas do histórico do Git, se desejado.

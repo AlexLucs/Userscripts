@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.9.1
+// @version      1.9.2
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -25,7 +25,7 @@
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
 	// === CONFIGURAÇÕES PADRÃO E CONSTANTES ===
-	const SCRIPT_VERSION = '1.9.1';
+	const SCRIPT_VERSION = '1.9.2';
 	// Fonte única para valores padrão, limites, incrementos e unidades das configurações.
 	const SETTING_SPECS = Object.freeze({
 		volumeStep: Object.freeze({ defaultValue: 5, min: 1, max: 50, step: 1, unit: '%' }),
@@ -84,8 +84,10 @@
 	const THUMB_GRID_SELECTOR = '.ytp-fullscreen-grid, .ytp-fullscreen-grid-main-content, .ytp-fullscreen-grid-stills, .ytp-fullscreen-grid-stills-container, [class*="fullscreen-grid"]';
 	const THUMB_RELEVANT_SELECTOR = `${THUMB_CARD_SELECTOR}, ${THUMB_GRID_SELECTOR}, .ytp-more-videos`;
 	const MORE_VIDEOS_BUTTON_SELECTOR = '.ytp-fullscreen-grid-expand-button';
-	const MORE_VIDEOS_LABELS = Object.freeze(['mais vídeos', 'more videos']);
-	const DISMISS_LABEL_PATTERN = /\b(?:minimizar|minimize|fechar|close|ocultar|hide|recolher|collapse|remover|remove)\b/i;
+	// Estado nativo da grade exposto pelo player em tela cheia (confirmado no DOM real em 2026-12-09):
+	// aberta → ytp-fullscreen-grid-active; fechada (primeira fileira aparecendo) → ytp-fullscreen-grid-peeking.
+	const GRID_OPEN_CLASS = 'ytp-fullscreen-grid-active';
+	const GRID_CLOSED_CLASS = 'ytp-fullscreen-grid-peeking';
 	const DISMISS_CLASS_PATTERN = /(?:^|[-_ ])(?:close|dismiss|collapse|minimize)(?:$|[-_ ])/i;
 	const THUMBS_OPEN_TIMEOUT_MS = 5000;
 	const THUMBS_EXIT_CHECK_DELAY_MS = 160;
@@ -299,41 +301,37 @@
 			}
 			return false;
 		}
-
-		// Fallback somente durante a abertura, quando o YouTube ainda não inseriu
-		// os cartões no DOM. Depois de ACTIVE, a ausência dos cartões encerra o modo.
-		const hasGridState = player.classList.contains('ytp-fullscreen-grid-active') ||
-			player.classList.contains('ytp-grid-scrolling') ||
-			player.classList.contains('ytp-grid-scrollable') ||
-			player.classList.contains('ytp-fullscreen-grid-peeking');
-		return fullscreenThumbsState === THUMBS_STATE.OPENING && hasGridState;
+		// Sem cartões no DOM não há grade visível. Classes como ytp-grid-scrolling/scrollable
+		// não servem de sinal: elas aparecem também com a grade fechada.
+		return false;
 	}
 
-	// Rótulo acessível do controle (sem textContent, que pode conter títulos de vídeos).
-	function getControlLabel(btn) {
-		return `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ` +
-			`${btn.getAttribute('data-title-no-tooltip') || ''}`;
+	// Lê o estado nativo da grade pelas classes do player, independente do idioma da interface:
+	// true = aberta, false = fechada, null = o player não expõe essas classes (outra interface),
+	// caso em que vale a detecção de reserva (botão de expansão e tecla V).
+	function readNativeGridOpen(player) {
+		if (!player?.classList) return null;
+		if (player.classList.contains(GRID_OPEN_CLASS)) return true;
+		if (player.classList.contains(GRID_CLOSED_CLASS)) return false;
+		return null;
 	}
 
-	// Somente o botão de expansão conhecido ou um controle rotulado como "mais vídeos".
-	// Botões genéricos da grade (fechar, cartões) não contam como alternância.
+	// Detecção de reserva: somente o botão de expansão, identificado pela classe.
+	// Rótulos e textos visíveis não são usados para funcionar em qualquer idioma
+	// (e porque o texto pode conter títulos de vídeos).
 	function getMoreVideosButton(el) {
 		if (!(el instanceof Element)) return null;
-		const btn = el.closest(`button, [role="button"], ${MORE_VIDEOS_BUTTON_SELECTOR}`);
-		if (!btn || btn.closest(THUMB_CARD_SELECTOR)) return null;
-		if (btn.matches(MORE_VIDEOS_BUTTON_SELECTOR)) return btn;
-		const label = `${getControlLabel(btn)} ${btn.textContent || ''}`.toLowerCase();
-		return MORE_VIDEOS_LABELS.some(text => label.includes(text)) ? btn : null;
+		const btn = el.closest(MORE_VIDEOS_BUTTON_SELECTOR);
+		return btn && !btn.closest(THUMB_CARD_SELECTOR) ? btn : null;
 	}
 
-	// Botão de fechar/minimizar dentro da grade, identificado por rótulo acessível ou classe,
-	// sempre com limite de palavra para evitar coincidências parciais ("closet", "hideout").
+	// Detecção de reserva: botão de fechar/minimizar dentro da grade, identificado só pela classe,
+	// com limite de palavra para evitar coincidências parciais.
 	function isDismissThumbsButton(el) {
 		if (!(el instanceof Element)) return false;
 		const btn = el.closest('button, [role="button"]');
 		if (!btn || !btn.closest(THUMB_GRID_SELECTOR) || btn.closest(THUMB_CARD_SELECTOR)) return false;
-		return DISMISS_LABEL_PATTERN.test(getControlLabel(btn)) ||
-			DISMISS_CLASS_PATTERN.test(String(btn.className || ''));
+		return DISMISS_CLASS_PATTERN.test(btn.getAttribute('class') || '');
 	}
 
 	function isThumbsOpeningTimedOut(now = Date.now()) {
@@ -476,7 +474,7 @@
 			subtree: true,
 			childList: true,
 			attributes: true,
-			attributeFilter: ['class', 'aria-expanded', 'aria-hidden', 'hidden']
+			attributeFilter: ['class', 'aria-hidden', 'hidden']
 		});
 	}
 
@@ -507,13 +505,14 @@
 		}
 	}
 
-	// O fechamento explícito é avaliado antes da alternância: assim o botão de fechar
-	// da grade nunca é tratado como "mostrar mais vídeos".
+	// Detecção de reserva por clique, usada só quando o player não expõe o estado nativo da grade.
+	// O fechamento explícito é avaliado antes da alternância.
 	function handleDocumentClick(event) {
 		const target = getEventTargetElement(event);
 		if (!(target instanceof Element) || isFromSettingsUi(event)) return;
 		const player = getPlayerFromEvent(event) || getCurrentPlayer(true);
 		if (!isPlayerFullscreen(player)) return;
+		if (readNativeGridOpen(player) !== null) return;
 
 		if (isDismissThumbsButton(target)) {
 			if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) resetFullscreenThumbsMode();
@@ -522,20 +521,9 @@
 
 		const toggleButton = getMoreVideosButton(target);
 		if (toggleButton) {
-			// O clique é capturado antes de o YouTube atualizar aria-expanded.
-			const wasActive = fullscreenThumbsState !== THUMBS_STATE.VOLUME;
-			withFullscreenPlayerNextFrame(currentPlayer => {
-				const expanded = toggleButton.isConnected ? toggleButton.getAttribute('aria-expanded') : null;
-				if (expanded === 'false') {
-					resetFullscreenThumbsMode();
-				} else if (expanded === 'true' || hasAnyVisibleThumbsShelf(currentPlayer)) {
-					activateFullscreenThumbsMode(currentPlayer);
-				} else if (wasActive) {
-					resetFullscreenThumbsMode();
-				} else {
-					activateFullscreenThumbsMode(currentPlayer);
-				}
-			});
+			// O botão não expõe aria-expanded: o clique simplesmente alterna o modo.
+			if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) resetFullscreenThumbsMode();
+			else activateFullscreenThumbsMode(player);
 			return;
 		}
 
@@ -557,6 +545,8 @@
 		if (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]')) return;
 		const player = getCurrentPlayer(true);
 		if (!isPlayerFullscreen(player)) return;
+		// Com o estado nativo disponível, o próprio YouTube trata a tecla V e o userscript só lê as classes.
+		if (readNativeGridOpen(player) !== null) return;
 		if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) resetFullscreenThumbsMode();
 		else activateFullscreenThumbsMode(player);
 	}
@@ -566,12 +556,20 @@
 	}
 
 	// Decide se o evento wheel pertence à navegação nativa das thumbnails.
-	// Efeito colateral intencional: encerra o modo quando o player saiu da tela cheia
-	// ou quando a grade não abriu dentro do tempo limite.
+	// Fonte principal: classes do player (independentes do idioma), lidas a cada evento,
+	// de modo que abrir/fechar por botão, tecla V, rolagem ou Esc é sempre refletido.
+	// Reserva (player sem essas classes): máquina de estados ativada pelo botão ou pela tecla V.
+	// Efeito colateral intencional: encerra o modo de reserva quando o player saiu da tela cheia,
+	// quando o estado nativo passa a existir ou quando a grade não abriu dentro do tempo limite.
 	function resolveThumbsWheelMode(player) {
 		if (!isPlayerFullscreen(player)) {
 			resetFullscreenThumbsMode();
 			return false;
+		}
+		const nativeOpen = readNativeGridOpen(player);
+		if (nativeOpen !== null) {
+			if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) resetFullscreenThumbsMode();
+			return nativeOpen;
 		}
 		if (fullscreenThumbsState === THUMBS_STATE.VOLUME) return false;
 
@@ -1281,7 +1279,7 @@
 			for (const type of ['keydown', 'keyup', 'keypress']) {
 				host.addEventListener(type, onHostKeyEvent);
 			}
-			// Em tela cheia o modal fica dentro do player: cliques, ponteiro e roda
+			// O modal pode ser montado dentro do elemento em tela cheia: cliques, ponteiro e roda
 			// não devem chegar aos handlers do YouTube (pausar, mostrar controles etc.).
 			for (const type of SETTINGS_ISOLATED_POINTER_EVENTS) {
 				host.addEventListener(type, stopEventPropagation);
@@ -1337,8 +1335,10 @@
 	}
 
 	// === INDICADOR DE VOLUME ===
+	// muted: true/false confirmados ou null (desconhecido). Sem saber o estado de mudo,
+	// o ícone segue apenas a faixa de volume, que é a informação confirmada exibida ao lado.
 	function getVolumeIcon(volume, muted) {
-		if (muted || volume === 0) return '🔇';
+		if (muted === true || volume === 0) return '🔇';
 		if (volume < 50) return '🔉';
 		return '🔊';
 	}
@@ -1426,7 +1426,7 @@
 		timers.frame = null;
 	}
 
-	function showOverlay(player, volume, muted = false) {
+	function showOverlay(player, volume, muted = null) {
 		const element = getOverlay(player);
 		let parts = overlayPartsByElement.get(element);
 		if (!parts) {
@@ -1608,6 +1608,24 @@
 		return direction;
 	}
 
+	// Aplica o volume e lê a confirmação, sem interpretar o resultado:
+	// { applied: false } quando setVolume() falha; { applied: true, confirmedVolume } quando é aceito,
+	// com confirmedVolume = null se a leitura posterior falhar ou não for numérica.
+	// Cada chamador decide o que fazer (consumir o evento, persistir, tentar de novo).
+	function trySetPlayerVolume(player, targetVolume) {
+		try {
+			player.setVolume(targetVolume);
+		} catch (error) {
+			return { applied: false, confirmedVolume: null, error };
+		}
+		try {
+			const reportedVolume = player.getVolume();
+			return { applied: true, confirmedVolume: Number.isFinite(reportedVolume) ? reportedVolume : null, error: null };
+		} catch (error) {
+			return { applied: true, confirmedVolume: null, error };
+		}
+	}
+
 	function consumeWheelEvent(event) {
 		event.preventDefault();
 		event.stopImmediatePropagation();
@@ -1619,7 +1637,7 @@
 		if (event.deltaY === 0) return;
 		if (event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
 		if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
-		// Rolagem sobre o modal de configurações (montado dentro do player em tela cheia).
+		// Rolagem sobre o modal de configurações ou o editor numérico não controla o volume.
 		if (isFromSettingsUi(event)) return;
 		const videoId = getVideoId();
 		if (!videoId) return;
@@ -1647,7 +1665,7 @@
 		if (atLimit) {
 			resetWheelAccumulator();
 			consumeWheelEvent(event);
-			safeShowOverlay(player, currentVolume, readPlayerMuted(player) === true);
+			safeShowOverlay(player, currentVolume, readPlayerMuted(player));
 			return;
 		}
 
@@ -1659,28 +1677,21 @@
 		}
 
 		const newVolume = Math.max(0, Math.min(100, currentVolume + step * settings.volumeStep));
-		try {
-			player.setVolume(newVolume);
-		} catch (error) {
-			console.warn(`${LOG_PREFIX} Não foi possível alterar o volume do player:`, error);
+		const result = trySetPlayerVolume(player, newVolume);
+		if (!result.applied) {
+			console.warn(`${LOG_PREFIX} Não foi possível alterar o volume do player:`, result.error);
 			return;
 		}
 
 		// null = não foi possível confirmar o volume efetivamente aplicado.
-		let confirmedVolume = null;
-		try {
-			const reportedVolume = player.getVolume();
-			if (Number.isFinite(reportedVolume)) confirmedVolume = reportedVolume;
-		} catch (error) {
-			console.warn(`${LOG_PREFIX} Não foi possível confirmar o volume aplicado:`, error);
-		}
-
+		const { confirmedVolume } = result;
 		if (confirmedVolume === null) {
+			console.warn(`${LOG_PREFIX} Não foi possível confirmar o volume aplicado:`, result.error ?? 'valor não numérico');
 			// setVolume() foi aceito, então o volume provavelmente mudou: o evento é consumido
 			// para a página não rolar, mas nada é persistido sem confirmação.
 			consumeWheelEvent(event);
 			markManualVolumeInteraction(videoId);
-			safeShowOverlay(player, newVolume, readPlayerMuted(player) === true);
+			safeShowOverlay(player, newVolume, readPlayerMuted(player));
 			return;
 		}
 		if (Math.abs(confirmedVolume - currentVolume) < VOLUME_CHANGE_EPSILON) {
@@ -1703,7 +1714,7 @@
 		}
 
 		schedulePersistYouTubeVolumePreference(confirmedVolume, isMuted);
-		safeShowOverlay(player, confirmedVolume, isMuted === true);
+		safeShowOverlay(player, confirmedVolume, isMuted);
 	}
 
 	// === VOLUME PADRÃO AUTOMÁTICO ===
@@ -1726,16 +1737,13 @@
 
 		const player = getCurrentPlayer();
 		if (isUsablePlayer(player)) {
-			try {
-				player.setVolume(settings.defaultVolume);
-				const appliedVolume = player.getVolume();
-				if (Number.isFinite(appliedVolume) &&
-					Math.abs(appliedVolume - settings.defaultVolume) <= DEFAULT_VOLUME_TOLERANCE) {
-					lastDefaultVideoId = videoId;
-					return;
-				}
-			} catch {
-				// O player ainda pode não estar pronto; tenta novamente sem sobrescrever uma interação manual.
+			// Falha ou ausência de confirmação significam que o player ainda pode não estar pronto;
+			// tenta novamente sem sobrescrever uma interação manual.
+			const { confirmedVolume } = trySetPlayerVolume(player, settings.defaultVolume);
+			if (confirmedVolume !== null &&
+				Math.abs(confirmedVolume - settings.defaultVolume) <= DEFAULT_VOLUME_TOLERANCE) {
+				lastDefaultVideoId = videoId;
+				return;
 			}
 		}
 
