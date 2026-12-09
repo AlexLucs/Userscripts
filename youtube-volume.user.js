@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.4.6
+// @version      1.4.7
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -19,6 +19,7 @@
 	'use strict';
 
 	// === DEFAULT SETTINGS ===
+	const SCRIPT_VERSION = '1.4.7';
 	const DEFAULT_SETTINGS = {
 		volumeStep: 5,
 		enableDefaultVolume: false,
@@ -79,6 +80,49 @@
 		}
 	}
 
+	// === FULLSCREEN "MORE VIDEOS" DETECTION ===
+	function isElementVisible(el) {
+		if (!el || !el.isConnected) return false;
+		const style = getComputedStyle(el);
+		if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+			return false;
+		}
+		const rect = el.getBoundingClientRect();
+		return rect.width > 0 && rect.height > 0;
+	}
+
+	function isFullscreenMoreVideosOpen(player) {
+		const isFullscreen =
+			Boolean(document.fullscreenElement) ||
+			player.classList.contains('ytp-fullscreen');
+		if (!isFullscreen) return false;
+
+		const selectors = [
+			'.ytp-fullscreen-grid',
+			'.ytp-endscreen-content',
+			'.ytp-more-videos',
+			'[class*="fullscreen-grid"]'
+		];
+
+		for (const selector of selectors) {
+			const candidates = player.querySelectorAll(selector);
+			for (const candidate of candidates) {
+				if (isElementVisible(candidate)) {
+					return true;
+				}
+			}
+		}
+
+		const ariaCandidates = player.querySelectorAll('[aria-label*="Mais vídeos" i], [aria-label*="More videos" i]');
+		for (const el of ariaCandidates) {
+			if (el.getAttribute('aria-expanded') === 'true' && isElementVisible(el)) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
 	// === DOM HELPERS (TRUSTED TYPES SAFE) ===
 	function createEl(tag, props = {}, children = []) {
 		const el = document.createElement(tag);
@@ -113,7 +157,6 @@
 			--btn-secondary: #e5e7eb;
 			--btn-secondary-text: #1f2937;
 			--border: rgba(0, 0, 0, 0.12);
-			--success: #15803d;
 			--error: #b91c1c;
 		}
 		@media (prefers-color-scheme: dark) {
@@ -126,7 +169,6 @@
 				--btn-secondary: #27272a;
 				--btn-secondary-text: #f4f4f5;
 				--border: rgba(255, 255, 255, 0.14);
-				--success: #4ade80;
 				--error: #f87171;
 			}
 		}
@@ -147,18 +189,45 @@
 			padding: 16px;
 		}
 		.panel {
+			position: relative;
 			width: min(440px, 100%);
 			background: var(--bg);
 			border: 1px solid var(--border);
 			border-radius: 14px;
-			padding: 24px;
+			padding: 24px 24px 28px;
 			box-shadow: 0 12px 44px rgba(0, 0, 0, 0.45);
 		}
+		.header {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			gap: 12px;
+			margin-bottom: 20px;
+		}
 		h2 {
-			margin: 0 0 20px;
+			margin: 0;
 			font-size: 20px;
 			font-weight: 700;
 			letter-spacing: -0.01em;
+		}
+		.close-x {
+			width: 32px;
+			height: 32px;
+			border: 0;
+			border-radius: 8px;
+			background: transparent;
+			color: var(--muted);
+			font-size: 20px;
+			line-height: 1;
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			cursor: pointer;
+			transition: background-color 140ms ease, color 140ms ease;
+		}
+		.close-x:hover {
+			background: var(--btn-secondary);
+			color: var(--text);
 		}
 		.group {
 			margin-bottom: 20px;
@@ -170,11 +239,32 @@
 			margin-bottom: 8px;
 			font-size: 14px;
 			font-weight: 600;
+			gap: 8px;
 		}
 		.value {
 			font-weight: 700;
 			font-variant-numeric: tabular-nums;
 			color: var(--accent);
+			cursor: pointer;
+			padding: 2px 6px;
+			border-radius: 6px;
+			transition: background-color 140ms ease;
+		}
+		.value:hover {
+			background: var(--btn-secondary);
+		}
+		.inline-input {
+			width: 84px;
+			padding: 3px 6px;
+			font-size: 13px;
+			font-weight: 700;
+			font-variant-numeric: tabular-nums;
+			text-align: right;
+			color: var(--text);
+			background: var(--btn-secondary);
+			border: 1px solid var(--accent);
+			border-radius: 6px;
+			outline: none;
 		}
 		input[type=range] {
 			width: 100%;
@@ -202,14 +292,14 @@
 		}
 		.buttons {
 			display: flex;
-			flex-wrap: wrap;
-			gap: 8px;
+			gap: 10px;
 			margin-top: 24px;
 		}
-		button {
+		.buttons button {
+			flex: 1 1 0;
 			border: 0;
 			border-radius: 8px;
-			padding: 10px 14px;
+			padding: 11px 14px;
 			font-size: 13px;
 			font-weight: 600;
 			cursor: pointer;
@@ -222,27 +312,32 @@
 		.save {
 			background: var(--accent);
 			color: #ffffff;
-			flex: 1 1 110px;
 		}
 		.save:hover {
 			background: var(--accent-hover);
 		}
-		.reset, .close {
+		.reset {
 			background: var(--btn-secondary);
 			color: var(--btn-secondary-text);
 		}
-		.reset:hover, .close:hover {
+		.reset:hover {
 			opacity: 0.9;
 		}
 		.status {
 			font-size: 12px;
 			font-weight: 500;
-			margin-top: 12px;
-			min-height: 18px;
-			color: var(--success);
-		}
-		.status.error {
+			margin-top: 10px;
+			min-height: 16px;
 			color: var(--error);
+		}
+		.version {
+			position: absolute;
+			right: 12px;
+			bottom: 8px;
+			font-size: 10px;
+			color: var(--muted);
+			opacity: 0.75;
+			user-select: none;
 		}
 		.hidden {
 			display: none !important;
@@ -266,7 +361,6 @@
 
 			const shadow = host.attachShadow({ mode: 'closed' });
 
-			// Usa adoptedStyleSheets quando disponível, com fallback para <style>.textContent
 			let appliedAdoptedSheet = false;
 			if (typeof CSSStyleSheet !== 'undefined' && 'adoptedStyleSheets' in shadow) {
 				try {
@@ -283,17 +377,104 @@
 				shadow.appendChild(styleEl);
 			}
 
-			const stepValue = createEl('span', { className: 'value' });
+			const statusEl = createEl('div', {
+				className: 'status',
+				role: 'status',
+				'aria-live': 'polite'
+			});
+
+			function setStatus(message = '') {
+				statusEl.textContent = message;
+			}
+
+			function makeEditableValue({ labelContainer, getMin, getMax, getCurrent, onCommit }) {
+				const valueEl = createEl('span', {
+					className: 'value',
+					title: 'Clique para digitar'
+				});
+				labelContainer.appendChild(valueEl);
+
+				let editing = false;
+
+				function startEditing(event) {
+					event.stopPropagation();
+					if (editing) return;
+					editing = true;
+
+					const min = getMin();
+					const max = getMax();
+					const current = getCurrent();
+
+					const input = createEl('input', {
+						type: 'number',
+						className: 'inline-input',
+						min: String(min),
+						max: String(max),
+						step: '1',
+						value: String(current)
+					});
+
+					valueEl.replaceWith(input);
+					input.focus();
+					input.select();
+
+					function finish(commit) {
+						if (!editing) return;
+						editing = false;
+						if (commit) {
+							const clamped = clamp(input.value, min, max);
+							onCommit(clamped);
+						}
+						input.replaceWith(valueEl);
+					}
+
+					input.addEventListener('keydown', e => {
+						if (e.key === 'Enter') {
+							e.preventDefault();
+							e.stopPropagation();
+							finish(true);
+						} else if (e.key === 'Escape') {
+							e.preventDefault();
+							e.stopPropagation();
+							finish(false);
+						}
+					});
+
+					input.addEventListener('blur', () => finish(true));
+				}
+
+				valueEl.addEventListener('click', startEditing);
+
+				return {
+					setText(text) {
+						valueEl.textContent = text;
+					}
+				};
+			}
+
+			const stepLabel = createEl('div', { className: 'label' }, [
+				createEl('span', { textContent: 'Incremento por rolagem' })
+			]);
 			const stepInput = createEl('input', {
 				type: 'range',
 				min: '1',
 				max: '50',
 				step: '1'
 			});
+			const stepDisplay = makeEditableValue({
+				labelContainer: stepLabel,
+				getMin: () => 1,
+				getMax: () => 50,
+				getCurrent: () => stepInput.value,
+				onCommit: val => {
+					stepInput.value = String(val);
+					updateDisplay();
+				}
+			});
 
 			const enableDefaultInput = createEl('input', { type: 'checkbox' });
 
-			const defaultValue = createEl('span', { className: 'value' });
+			const defaultValueEl = createEl('span', { className: 'value' });
 			const defaultVolumeInput = createEl('input', {
 				type: 'range',
 				min: '0',
@@ -303,34 +484,35 @@
 			const defaultGroup = createEl('div', { className: 'group' }, [
 				createEl('div', { className: 'label' }, [
 					createEl('span', { textContent: 'Volume padrão' }),
-					defaultValue
+					defaultValueEl
 				]),
 				defaultVolumeInput
 			]);
 
-			const durationValue = createEl('span', { className: 'value' });
+			const durationLabel = createEl('div', { className: 'label' }, [
+				createEl('span', { textContent: 'Duração do indicador' })
+			]);
 			const durationInput = createEl('input', {
 				type: 'range',
 				min: '250',
 				max: '3000',
 				step: '250'
 			});
-
-			const statusEl = createEl('div', {
-				className: 'status',
-				role: 'status',
-				'aria-live': 'polite'
+			const durationDisplay = makeEditableValue({
+				labelContainer: durationLabel,
+				getMin: () => 250,
+				getMax: () => 3000,
+				getCurrent: () => durationInput.value,
+				onCommit: val => {
+					durationInput.value = String(val);
+					updateDisplay();
+				}
 			});
 
-			function setStatus(message, isError = false) {
-				statusEl.textContent = message;
-				statusEl.classList.toggle('error', isError);
-			}
-
 			function updateDisplay() {
-				stepValue.textContent = `${stepInput.value}%`;
-				defaultValue.textContent = `${defaultVolumeInput.value}%`;
-				durationValue.textContent = `${durationInput.value} ms`;
+				stepDisplay.setText(`${stepInput.value}%`);
+				defaultValueEl.textContent = `${defaultVolumeInput.value}%`;
+				durationDisplay.setText(`${durationInput.value} ms`);
 				defaultGroup.classList.toggle('hidden', !enableDefaultInput.checked);
 			}
 
@@ -368,13 +550,21 @@
 			durationInput.addEventListener('input', updateDisplay);
 			enableDefaultInput.addEventListener('change', updateDisplay);
 
+			const closeXButton = createEl('button', {
+				className: 'close-x',
+				type: 'button',
+				'aria-label': 'Fechar',
+				textContent: '×',
+				onClick: closeSettings
+			});
+
 			const resetButton = createEl('button', {
 				className: 'reset',
 				type: 'button',
-				textContent: 'Restaurar padrões',
+				textContent: 'Restaurar',
 				onClick: () => {
 					setValues(DEFAULT_SETTINGS);
-					setStatus('Valores padrão restaurados. Salve para confirmar.');
+					setStatus('Valores padrão restaurados. Clique em Salvar para aplicar.');
 				}
 			});
 
@@ -384,32 +574,11 @@
 				textContent: 'Salvar',
 				onClick: () => {
 					if (persistCurrentValues()) {
-						setValues(settings);
-						setStatus('Configurações salvas.');
-					} else {
-						setStatus('Erro ao salvar configurações.', true);
-					}
-				}
-			});
-
-			const saveCloseButton = createEl('button', {
-				className: 'save',
-				type: 'button',
-				textContent: 'Salvar e fechar',
-				onClick: () => {
-					if (persistCurrentValues()) {
 						closeSettings();
 					} else {
-						setStatus('Erro ao salvar configurações.', true);
+						setStatus('Erro ao salvar configurações.');
 					}
 				}
-			});
-
-			const closeButton = createEl('button', {
-				className: 'close',
-				type: 'button',
-				textContent: 'Fechar',
-				onClick: closeSettings
 			});
 
 			const panel = createEl('div', {
@@ -418,15 +587,15 @@
 				'aria-modal': 'true',
 				'aria-labelledby': 'settings-title'
 			}, [
-				createEl('h2', {
-					id: 'settings-title',
-					textContent: 'YouTube Volume Control'
-				}),
+				createEl('div', { className: 'header' }, [
+					createEl('h2', {
+						id: 'settings-title',
+						textContent: 'YouTube Volume Control'
+					}),
+					closeXButton
+				]),
 				createEl('div', { className: 'group' }, [
-					createEl('div', { className: 'label' }, [
-						createEl('span', { textContent: 'Incremento por rolagem' }),
-						stepValue
-					]),
+					stepLabel,
 					stepInput,
 					createEl('div', {
 						className: 'description',
@@ -450,10 +619,7 @@
 				]),
 				defaultGroup,
 				createEl('div', { className: 'group' }, [
-					createEl('div', { className: 'label' }, [
-						createEl('span', { textContent: 'Duração do indicador' }),
-						durationValue
-					]),
+					durationLabel,
 					durationInput,
 					createEl('div', {
 						className: 'description',
@@ -462,11 +628,13 @@
 				]),
 				createEl('div', { className: 'buttons' }, [
 					resetButton,
-					saveButton,
-					saveCloseButton,
-					closeButton
+					saveButton
 				]),
-				statusEl
+				statusEl,
+				createEl('span', {
+					className: 'version',
+					textContent: `v${SCRIPT_VERSION}`
+				})
 			]);
 
 			const backdrop = createEl('div', {
@@ -618,6 +786,7 @@
 
 		const player = getPlayer(event.target);
 		if (!player) return;
+		if (isFullscreenMoreVideosOpen(player)) return;
 
 		let currentVolume;
 		try {
