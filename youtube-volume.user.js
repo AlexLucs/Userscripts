@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.4.1
+// @version      1.4.2
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -19,8 +19,19 @@
 	'use strict';
 
 	// === USER SETTINGS ===
-	const VOLUME_STEP = 1;
+
+	// Volume adjustment per mouse wheel event (1-50).
+	const VOLUME_STEP = 5;
+
+	// Automatically set volume when opening a new video.
+	const ENABLE_DEFAULT_VOLUME = false;
+
+	// Default volume for new videos (0-100).
+	const DEFAULT_VOLUME = 50;
+
+	// Time the volume indicator remains visible (milliseconds).
 	const OVERLAY_DURATION = 1000;
+
 	// === /USER SETTINGS ===
 
 	const OVERLAY_ID = 'vm-youtube-volume-overlay';
@@ -28,10 +39,13 @@
 
 	let overlay = null;
 	let overlayTimer = null;
+	let lastDefaultVideoId = null;
+	let defaultVolumeToken = 0;
 
-	function isWatchPage() {
-		return location.pathname === '/watch' &&
-			!!new URLSearchParams(location.search).get('v');
+	function getVideoId() {
+		if (location.pathname !== '/watch') return null;
+
+		return new URLSearchParams(location.search).get('v');
 	}
 
 	function getPlayer(target) {
@@ -47,42 +61,42 @@
 		return player;
 	}
 
-	function getOverlay() {
-		if (overlay?.isConnected) return overlay;
+	function getOverlay(player) {
+		if (overlay?.parentElement !== player) {
+			overlay = player.querySelector(`#${OVERLAY_ID}`);
 
-		overlay = document.getElementById(OVERLAY_ID);
+			if (!overlay) {
+				overlay = document.createElement('div');
+				overlay.id = OVERLAY_ID;
 
-		if (!overlay) {
-			overlay = document.createElement('div');
-			overlay.id = OVERLAY_ID;
+				overlay.style.cssText = [
+					'position:absolute',
+					'top:24px',
+					'right:32px',
+					'padding:8px 16px',
+					'background:rgba(0,0,0,0.7)',
+					'color:#fff',
+					'font-size:36px',
+					'font-weight:700',
+					'line-height:1.2',
+					'border-radius:8px',
+					'z-index:999999',
+					'pointer-events:none',
+					'display:none'
+				].join(';');
 
-			overlay.style.cssText = [
-				'position:fixed',
-				'top:24px',
-				'right:32px',
-				'padding:8px 16px',
-				'background:rgba(0,0,0,0.7)',
-				'color:#fff',
-				'font-size:36px',
-				'font-weight:700',
-				'line-height:1.2',
-				'border-radius:8px',
-				'z-index:999999',
-				'pointer-events:none',
-				'display:none'
-			].join(';');
+				overlay.setAttribute('role', 'status');
+				overlay.setAttribute('aria-live', 'polite');
+			}
 
-			overlay.setAttribute('role', 'status');
-			overlay.setAttribute('aria-live', 'polite');
-
-			document.body.appendChild(overlay);
+			player.appendChild(overlay);
 		}
 
 		return overlay;
 	}
 
-	function showOverlay(volume) {
-		const element = getOverlay();
+	function showOverlay(player, volume) {
+		const element = getOverlay(player);
 
 		element.textContent = `${volume}%`;
 		element.style.display = 'block';
@@ -105,7 +119,7 @@
 	}
 
 	function handleScroll(event) {
-		if (!isWatchPage()) return;
+		if (!getVideoId()) return;
 
 		// Ignore horizontal and modified scrolling.
 		if (event.deltaX !== 0 || event.deltaY === 0) return;
@@ -133,8 +147,7 @@
 				: -VOLUME_STEP)
 		));
 
-		// Consume the event to prevent YouTube from
-		// interpreting the same scroll as thumbnail navigation.
+		// Prevent YouTube from processing the same wheel event.
 		event.preventDefault();
 		event.stopImmediatePropagation();
 
@@ -142,19 +155,62 @@
 
 		try {
 			player.setVolume(newVolume);
-			showOverlay(newVolume);
+			showOverlay(player, newVolume);
 		} catch {
 			return;
 		}
 	}
 
-	// Capture wheel events before they reach the player.
+	function applyDefaultVolume(token, videoId, attempts = 0) {
+		if (token !== defaultVolumeToken) return;
+		if (getVideoId() !== videoId) return;
+
+		const player = getPlayer(
+			document.querySelector(PLAYER_SELECTOR)
+		);
+
+		if (player) {
+			try {
+				player.setVolume(DEFAULT_VOLUME);
+				lastDefaultVideoId = videoId;
+				return;
+			} catch {
+				// Retry if the player is not ready.
+			}
+		}
+
+		if (attempts < 20) {
+			setTimeout(() => {
+				applyDefaultVolume(token, videoId, attempts + 1);
+			}, 250);
+		}
+	}
+
+	function handleNavigation() {
+		hideOverlay();
+
+		if (!ENABLE_DEFAULT_VOLUME) return;
+
+		const videoId = getVideoId();
+
+		if (!videoId || videoId === lastDefaultVideoId) return;
+
+		const token = ++defaultVolumeToken;
+
+		applyDefaultVolume(token, videoId);
+	}
+
+	// Capture wheel events before they reach YouTube.
 	window.addEventListener('wheel', handleScroll, {
 		capture: true,
 		passive: false
 	});
 
-	// Hide the indicator during SPA navigation.
+	// Handle YouTube SPA navigation.
 	window.addEventListener('yt-navigate-start', hideOverlay);
+	window.addEventListener('yt-navigate-finish', handleNavigation);
+
+	// Apply default volume on initial page load.
+	handleNavigation();
 
 })();
