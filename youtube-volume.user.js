@@ -1,22 +1,23 @@
- // ==UserScript==
- // @name         YouTube Volume Control on Scroll
- // @namespace    https://github.com/AlexLucs/Userscripts
- // @version      1.4.4
- // @description  Control YouTube volume using the mouse wheel over the video player.
- // @author       AlexLucs
- // @homepageURL  https://github.com/AlexLucs/Userscripts
- // @supportURL   https://github.com/AlexLucs/Userscripts/issues
- // @updateURL    https://raw.githubusercontent.com/AlexLucs/Userscripts/main/youtube-volume.user.js
- // @downloadURL  https://raw.githubusercontent.com/AlexLucs/Userscripts/main/youtube-volume.user.js
- // @match        *://www.youtube.com/*
- // @grant        GM_getValue
- // @grant        GM_setValue
- // @grant        GM_registerMenuCommand
- // @run-at       document-end
- // @license      MIT
- // ==/UserScript==
+// ==UserScript==
+// @name         YouTube Volume Control on Scroll
+// @namespace    https://github.com/AlexLucs/Userscripts
+// @version      1.4.5
+// @description  Control YouTube volume using the mouse wheel over the video player.
+// @author       AlexLucs
+// @homepageURL  https://github.com/AlexLucs/Userscripts
+// @supportURL   https://github.com/AlexLucs/Userscripts/issues
+// @updateURL    https://raw.githubusercontent.com/AlexLucs/Userscripts/main/youtube-volume.user.js
+// @downloadURL  https://raw.githubusercontent.com/AlexLucs/Userscripts/main/youtube-volume.user.js
+// @match        *://www.youtube.com/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @run-at       document-end
+// @license      MIT
+// ==/UserScript==
 (function () {
 	'use strict';
+
 	// === DEFAULT SETTINGS ===
 	const DEFAULT_SETTINGS = {
 		volumeStep: 5,
@@ -26,19 +27,34 @@
 	};
 	const STORAGE_KEY = 'youtubeVolumeSettings';
 	const OVERLAY_ID = 'vm-youtube-volume-overlay';
+	const SETTINGS_ID = 'vm-youtube-settings';
 	const PLAYER_SELECTOR = '.html5-video-player';
+
 	let settings = loadSettings();
-	let overlay = null;
+	const overlaysByPlayer = new WeakMap();
+	let activeOverlay = null;
 	let overlayTimer = null;
+	let overlayHideTimer = null;
 	let lastDefaultVideoId = null;
 	let defaultVolumeToken = 0;
+	let defaultVolumeRetryTimer = null;
+
 	// === SETTINGS STORAGE ===
+	function clamp(value, min, max) {
+		const number = Number(value);
+		if (!Number.isFinite(number)) return min;
+		return Math.max(min, Math.min(max, Math.round(number)));
+	}
+
 	function loadSettings() {
 		try {
 			const saved = GM_getValue(STORAGE_KEY, {});
+			if (!saved || typeof saved !== 'object') {
+				return { ...DEFAULT_SETTINGS };
+			}
 			return {
 				volumeStep: clamp(saved.volumeStep ?? DEFAULT_SETTINGS.volumeStep, 1, 50),
-				enableDefaultVolume: saved.enableDefaultVolume ?? DEFAULT_SETTINGS.enableDefaultVolume,
+				enableDefaultVolume: Boolean(saved.enableDefaultVolume ?? DEFAULT_SETTINGS.enableDefaultVolume),
 				defaultVolume: clamp(saved.defaultVolume ?? DEFAULT_SETTINGS.defaultVolume, 0, 100),
 				overlayDuration: clamp(saved.overlayDuration ?? DEFAULT_SETTINGS.overlayDuration, 250, 3000)
 			};
@@ -46,257 +62,338 @@
 			return { ...DEFAULT_SETTINGS };
 		}
 	}
+
 	function saveSettings(newSettings) {
-		settings = { ...newSettings };
+		const sanitized = {
+			volumeStep: clamp(newSettings.volumeStep, 1, 50),
+			enableDefaultVolume: Boolean(newSettings.enableDefaultVolume),
+			defaultVolume: clamp(newSettings.defaultVolume, 0, 100),
+			overlayDuration: clamp(newSettings.overlayDuration, 250, 3000)
+		};
 		try {
-			GM_setValue(STORAGE_KEY, settings);
+			GM_setValue(STORAGE_KEY, sanitized);
+			settings = sanitized;
 			return true;
 		} catch {
 			return false;
 		}
 	}
-	function clamp(value, min, max) {
-		const number = Number(value);
-		if (!Number.isFinite(number)) return min;
-		return Math.max(min, Math.min(max, Math.round(number)));
-	}
+
 	// === SETTINGS INTERFACE ===
 	function openSettings() {
-		const existing = document.getElementById('vm-youtube-settings');
-		if (existing) {
-			existing.remove();
-			return;
-		}
-		const host = document.createElement('div');
-		host.id = 'vm-youtube-settings';
-		document.documentElement.appendChild(host);
-		const shadow = host.attachShadow({ mode: 'closed' });
-		shadow.innerHTML = `
-			<style>
-				:host {
-					all: initial;
-				}
-				* {
-					box-sizing: border-box;
-				}
-				.backdrop {
-					position: fixed;
-					inset: 0;
-					z-index: 2147483647;
-					background: rgba(0,0,0,.65);
-					display: flex;
-					align-items: center;
-					justify-content: center;
-					font-family: Arial, sans-serif;
-					color: #222;
-				}
-				.panel {
-					width: min(420px, calc(100vw - 32px));
-					background: #fff;
-					border-radius: 12px;
-					padding: 24px;
-					box-shadow: 0 8px 40px rgba(0,0,0,.4);
-				}
-				h2 {
-					margin: 0 0 22px;
-					font-size: 21px;
-				}
-				.group {
-					margin-bottom: 22px;
-				}
-				.label {
-					display: flex;
-					justify-content: space-between;
-					align-items: center;
-					margin-bottom: 10px;
-					font-size: 14px;
-					font-weight: 600;
-				}
-				.value {
-					font-weight: 700;
-					color: #2563eb;
-				}
-				input[type=range] {
-					width: 100%;
-					cursor: pointer;
-					accent-color: #2563eb;
-				}
-				input[type=checkbox] {
-					width: 18px;
-					height: 18px;
-					accent-color: #2563eb;
-					cursor: pointer;
-				}
-				.description {
-					font-size: 12px;
-					color: #666;
-					margin-top: 6px;
-				}
-				.row {
-					display: flex;
-					align-items: center;
-					justify-content: space-between;
-					gap: 12px;
-				}
-				.buttons {
-					display: flex;
-					gap: 10px;
-					margin-top: 26px;
-				}
-				button {
-					border: 0;
-					border-radius: 6px;
-					padding: 11px 15px;
-					font-size: 13px;
-					font-weight: 600;
-					cursor: pointer;
-				}
-				.save {
-					background: #2563eb;
-					color: white;
-					flex: 1;
-				}
-				.reset {
-					background: #e5e7eb;
-					color: #333;
-				}
-				.close {
-					background: #e5e7eb;
-					color: #333;
-				}
-				.status {
-					font-size: 12px;
-					margin-top: 12px;
-					min-height: 16px;
-					color: #15803d;
-				}
-				.hidden {
-					display: none !important;
-				}
-			</style>
-			<div class="backdrop" id="backdrop">
-				<div class="panel" role="dialog" aria-modal="true"
-					aria-labelledby="settings-title">
-					<h2 id="settings-title">YouTube Volume Control</h2>
-					<div class="group">
-						<div class="label">
-							<span>Incremento por rolagem</span>
-							<span class="value" id="step-value"></span>
-						</div>
-						<input id="step" type="range" min="1" max="50" step="1">
-						<div class="description">
-							Percentual de alteração a cada movimento do scroll.
-						</div>
-					</div>
-					<div class="group">
-						<div class="row">
-							<div>
-								<div class="label">Volume padrão automático</div>
-								<div class="description">
-									Aplicar ao abrir cada vídeo.
-								</div>
+		try {
+			const existing = document.getElementById(SETTINGS_ID);
+			if (existing) {
+				existing.remove();
+				return;
+			}
+
+			const mountRoot = document.body || document.documentElement;
+			if (!mountRoot) return;
+
+			const host = document.createElement('div');
+			host.id = SETTINGS_ID;
+			mountRoot.appendChild(host);
+
+			const shadow = host.attachShadow({ mode: 'closed' });
+			shadow.innerHTML = `
+				<style>
+					:host {
+						all: initial;
+						--bg: #ffffff;
+						--text: #18181b;
+						--muted: #52525b;
+						--accent: #2563eb;
+						--accent-hover: #1d4ed8;
+						--btn-secondary: #e5e7eb;
+						--btn-secondary-text: #1f2937;
+						--border: rgba(0, 0, 0, 0.12);
+						--success: #15803d;
+						--error: #b91c1c;
+					}
+					@media (prefers-color-scheme: dark) {
+						:host {
+							--bg: #18181b;
+							--text: #f4f4f5;
+							--muted: #a1a1aa;
+							--accent: #3b82f6;
+							--accent-hover: #2563eb;
+							--btn-secondary: #27272a;
+							--btn-secondary-text: #f4f4f5;
+							--border: rgba(255, 255, 255, 0.14);
+							--success: #4ade80;
+							--error: #f87171;
+						}
+					}
+					* {
+						box-sizing: border-box;
+					}
+					.backdrop {
+						position: fixed;
+						inset: 0;
+						z-index: 2147483646;
+						background: rgba(0, 0, 0, 0.65);
+						backdrop-filter: blur(3px);
+						display: flex;
+						align-items: center;
+						justify-content: center;
+						font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+						color: var(--text);
+						padding: 16px;
+					}
+					.panel {
+						width: min(440px, 100%);
+						background: var(--bg);
+						border: 1px solid var(--border);
+						border-radius: 14px;
+						padding: 24px;
+						box-shadow: 0 12px 44px rgba(0, 0, 0, 0.45);
+					}
+					h2 {
+						margin: 0 0 20px;
+						font-size: 20px;
+						font-weight: 700;
+						letter-spacing: -0.01em;
+					}
+					.group {
+						margin-bottom: 20px;
+					}
+					.label {
+						display: flex;
+						justify-content: space-between;
+						align-items: center;
+						margin-bottom: 8px;
+						font-size: 14px;
+						font-weight: 600;
+					}
+					.value {
+						font-weight: 700;
+						font-variant-numeric: tabular-nums;
+						color: var(--accent);
+					}
+					input[type=range] {
+						width: 100%;
+						cursor: pointer;
+						accent-color: var(--accent);
+					}
+					input[type=checkbox] {
+						width: 18px;
+						height: 18px;
+						flex-shrink: 0;
+						accent-color: var(--accent);
+						cursor: pointer;
+					}
+					.description {
+						font-size: 12px;
+						color: var(--muted);
+						margin-top: 4px;
+						line-height: 1.4;
+					}
+					.row {
+						display: flex;
+						align-items: center;
+						justify-content: space-between;
+						gap: 14px;
+					}
+					.buttons {
+						display: flex;
+						flex-wrap: wrap;
+						gap: 8px;
+						margin-top: 24px;
+					}
+					button {
+						border: 0;
+						border-radius: 8px;
+						padding: 10px 14px;
+						font-size: 13px;
+						font-weight: 600;
+						cursor: pointer;
+						transition: background-color 140ms ease, opacity 140ms ease;
+					}
+					button:focus-visible {
+						outline: 2px solid var(--accent);
+						outline-offset: 2px;
+					}
+					.save {
+						background: var(--accent);
+						color: #ffffff;
+						flex: 1 1 110px;
+					}
+					.save:hover {
+						background: var(--accent-hover);
+					}
+					.reset, .close {
+						background: var(--btn-secondary);
+						color: var(--btn-secondary-text);
+					}
+					.reset:hover, .close:hover {
+						opacity: 0.9;
+					}
+					.status {
+						font-size: 12px;
+						font-weight: 500;
+						margin-top: 12px;
+						min-height: 18px;
+						color: var(--success);
+					}
+					.status.error {
+						color: var(--error);
+					}
+					.hidden {
+						display: none !important;
+					}
+				</style>
+				<div class="backdrop" id="backdrop">
+					<div class="panel" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+						<h2 id="settings-title">YouTube Volume Control</h2>
+						<div class="group">
+							<div class="label">
+								<span>Incremento por rolagem</span>
+								<span class="value" id="step-value"></span>
 							</div>
-							<input id="enable-default" type="checkbox">
+							<input id="step" type="range" min="1" max="50" step="1">
+							<div class="description">
+								Percentual de alteração a cada movimento do scroll.
+							</div>
 						</div>
-					</div>
-					<div class="group" id="default-group">
-						<div class="label">
-							<span>Volume padrão</span>
-							<span class="value" id="default-value"></span>
+						<div class="group">
+							<div class="row">
+								<div>
+									<div class="label">Volume padrão automático</div>
+									<div class="description">
+										Aplicar ao abrir cada vídeo.
+									</div>
+								</div>
+								<input id="enable-default" type="checkbox">
+							</div>
 						</div>
-						<input id="default-volume" type="range"
-							min="0" max="100" step="1">
-					</div>
-					<div class="group">
-						<div class="label">
-							<span>Duração do indicador</span>
-							<span class="value" id="duration-value"></span>
+						<div class="group" id="default-group">
+							<div class="label">
+								<span>Volume padrão</span>
+								<span class="value" id="default-value"></span>
+							</div>
+							<input id="default-volume" type="range" min="0" max="100" step="1">
 						</div>
-						<input id="duration" type="range"
-							min="250" max="3000" step="250">
-						<div class="description">
-							Tempo de exibição do percentual na tela.
+						<div class="group">
+							<div class="label">
+								<span>Duração do indicador</span>
+								<span class="value" id="duration-value"></span>
+							</div>
+							<input id="duration" type="range" min="250" max="3000" step="250">
+							<div class="description">
+								Tempo de exibição do percentual na tela.
+							</div>
 						</div>
+						<div class="buttons">
+							<button class="reset" id="reset" type="button">Restaurar padrões</button>
+							<button class="save" id="save" type="button">Salvar</button>
+							<button class="save" id="save-close" type="button">Salvar e fechar</button>
+							<button class="close" id="close" type="button">Fechar</button>
+						</div>
+						<div class="status" id="status" role="status" aria-live="polite"></div>
 					</div>
-					<div class="buttons">
-						<button class="reset" id="reset">Restaurar padrões</button>
-						<button class="save" id="save">Salvar</button>
-						<button class="close" id="close">Fechar</button>
-					</div>
-					<div class="status" id="status"></div>
 				</div>
-			</div>
-		`;
-		const $ = id => shadow.getElementById(id);
-		const step = $('step');
-		const defaultVolume = $('default-volume');
-		const duration = $('duration');
-		const enableDefault = $('enable-default');
-		const defaultGroup = $('default-group');
-		function updateDisplay() {
-			$('step-value').textContent = `${step.value}%`;
-			$('default-value').textContent = `${defaultVolume.value}%`;
-			$('duration-value').textContent = `${duration.value} ms`;
-			defaultGroup.classList.toggle('hidden', !enableDefault.checked);
-		}
-		function setValues(value) {
-			step.value = value.volumeStep;
-			enableDefault.checked = value.enableDefaultVolume;
-			defaultVolume.value = value.defaultVolume;
-			duration.value = value.overlayDuration;
-			updateDisplay();
-		}
-		setValues(settings);
-		step.addEventListener('input', updateDisplay);
-		defaultVolume.addEventListener('input', updateDisplay);
-		duration.addEventListener('input', updateDisplay);
-		enableDefault.addEventListener('change', updateDisplay);
-		function closeSettings() {
-			host.remove();
-		}
-		const closeButton = $('close');
-		const saveButton = $('save');
-		const resetButton = $('reset');
-		const backdrop = $('backdrop');
-		const status = $('status');
-		closeButton.addEventListener('click', closeSettings);
-		saveButton.addEventListener('click', () => {
-			const newSettings = {
-				volumeStep: clamp(step.value, 1, 50),
-				enableDefaultVolume: enableDefault.checked,
-				defaultVolume: clamp(defaultVolume.value, 0, 100),
-				overlayDuration: clamp(duration.value, 250, 3000)
-			};
-			if (saveSettings(newSettings)) {
-				status.textContent = 'Configurações salvas.';
+			`;
+
+			const $ = id => shadow.getElementById(id);
+			const step = $('step');
+			const defaultVolume = $('default-volume');
+			const duration = $('duration');
+			const enableDefault = $('enable-default');
+			const defaultGroup = $('default-group');
+			const closeButton = $('close');
+			const saveButton = $('save');
+			const saveCloseButton = $('save-close');
+			const resetButton = $('reset');
+			const backdrop = $('backdrop');
+			const status = $('status');
+
+			function setStatus(message, isError = false) {
+				status.textContent = message;
+				status.classList.toggle('error', isError);
+			}
+
+			function updateDisplay() {
+				$('step-value').textContent = `${step.value}%`;
+				$('default-value').textContent = `${defaultVolume.value}%`;
+				$('duration-value').textContent = `${duration.value} ms`;
+				defaultGroup.classList.toggle('hidden', !enableDefault.checked);
+			}
+
+			function setValues(value) {
+				step.value = value.volumeStep;
+				enableDefault.checked = value.enableDefaultVolume;
+				defaultVolume.value = value.defaultVolume;
+				duration.value = value.overlayDuration;
 				updateDisplay();
-			} else {
-				status.textContent = 'Erro ao salvar configurações.';
 			}
-		});
-		resetButton.addEventListener('click', () => {
-			setValues(DEFAULT_SETTINGS);
-			status.textContent = 'Valores padrão restaurados. Salve para confirmar.';
-		});
-		// Close only when the click targets the backdrop itself,
-		// not when it targets the settings panel or its controls.
-		backdrop.addEventListener('click', event => {
-			if (event.target === backdrop) {
-				closeSettings();
+
+			function onKeyDown(event) {
+				if (event.key === 'Escape') {
+					event.preventDefault();
+					closeSettings();
+				}
 			}
-		});
-		shadow.addEventListener('keydown', event => {
-			if (event.key === 'Escape') {
-				closeSettings();
+
+			function closeSettings() {
+				document.removeEventListener('keydown', onKeyDown);
+				host.remove();
 			}
-		});
+
+			function persistCurrentValues() {
+				return saveSettings({
+					volumeStep: step.value,
+					enableDefaultVolume: enableDefault.checked,
+					defaultVolume: defaultVolume.value,
+					overlayDuration: duration.value
+				});
+			}
+
+			setValues(settings);
+			step.addEventListener('input', updateDisplay);
+			defaultVolume.addEventListener('input', updateDisplay);
+			duration.addEventListener('input', updateDisplay);
+			enableDefault.addEventListener('change', updateDisplay);
+
+			closeButton.addEventListener('click', closeSettings);
+			saveButton.addEventListener('click', () => {
+				if (persistCurrentValues()) {
+					setValues(settings);
+					setStatus('Configurações salvas.');
+				} else {
+					setStatus('Erro ao salvar configurações.', true);
+				}
+			});
+			saveCloseButton.addEventListener('click', () => {
+				if (persistCurrentValues()) {
+					closeSettings();
+				} else {
+					setStatus('Erro ao salvar configurações.', true);
+				}
+			});
+			resetButton.addEventListener('click', () => {
+				setValues(DEFAULT_SETTINGS);
+				setStatus('Valores padrão restaurados. Salve para confirmar.');
+			});
+			backdrop.addEventListener('click', event => {
+				if (event.target === backdrop) {
+					closeSettings();
+				}
+			});
+			document.addEventListener('keydown', onKeyDown);
+		} catch (error) {
+			console.error('[YouTube Volume Control] Falha ao abrir configurações:', error);
+		}
 	}
+
 	GM_registerMenuCommand('Configurações do controle de volume', openSettings);
+
 	// === YOUTUBE PLAYER ===
 	function getVideoId() {
 		if (location.pathname !== '/watch') return null;
 		return new URLSearchParams(location.search).get('v');
 	}
+
 	function getPlayer(target) {
 		if (!(target instanceof Element)) return null;
 		const player = target.closest(PLAYER_SELECTOR);
@@ -305,60 +402,125 @@
 			typeof player.setVolume !== 'function') return null;
 		return player;
 	}
+
 	// === VOLUME INDICATOR ===
-	function getOverlay(player) {
-		if (overlay?.parentElement !== player) {
-			overlay = player.querySelector(`#${OVERLAY_ID}`);
-			if (!overlay) {
-				overlay = document.createElement('div');
-				overlay.id = OVERLAY_ID;
-				overlay.style.cssText = [
-					'position:absolute',
-					'top:24px',
-					'right:32px',
-					'padding:8px 16px',
-					'background:rgba(0,0,0,0.7)',
-					'color:#fff',
-					'font-size:36px',
-					'font-weight:700',
-					'line-height:1.2',
-					'border-radius:8px',
-					'z-index:999999',
-					'pointer-events:none',
-					'display:none'
-				].join(';');
-				overlay.setAttribute('role', 'status');
-				overlay.setAttribute('aria-live', 'polite');
-			}
-			player.appendChild(overlay);
-		}
-		return overlay;
+	function getVolumeIcon(volume, muted) {
+		if (muted || volume === 0) return '🔇';
+		if (volume < 50) return '🔉';
+		return '🔊';
 	}
-	function showOverlay(player, volume) {
+
+	function createOverlayElement() {
+		const el = document.createElement('div');
+		el.id = OVERLAY_ID;
+		el.style.cssText = [
+			'position:absolute',
+			'top:clamp(12px, 2.5vw, 24px)',
+			'right:clamp(14px, 3vw, 32px)',
+			'display:flex',
+			'align-items:center',
+			'gap:10px',
+			'padding:8px 14px',
+			'background:rgba(15, 15, 15, 0.78)',
+			'backdrop-filter:blur(6px)',
+			'color:#ffffff',
+			'font-family:system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif',
+			'font-size:clamp(20px, 3vw, 36px)',
+			'font-weight:700',
+			'font-variant-numeric:tabular-nums',
+			'line-height:1.15',
+			'border-radius:10px',
+			'border:1px solid rgba(255, 255, 255, 0.14)',
+			'box-shadow:0 6px 24px rgba(0, 0, 0, 0.35)',
+			'z-index:999999',
+			'pointer-events:none',
+			'opacity:0',
+			'transform:translateY(-4px) scale(0.97)',
+			'transition:opacity 140ms ease, transform 140ms ease',
+			'visibility:hidden'
+		].join(';');
+		el.setAttribute('role', 'status');
+		el.setAttribute('aria-live', 'polite');
+
+		const icon = document.createElement('span');
+		icon.className = 'yt-vol-icon';
+		icon.setAttribute('aria-hidden', 'true');
+
+		const text = document.createElement('span');
+		text.className = 'yt-vol-text';
+
+		el.append(icon, text);
+		return el;
+	}
+
+	function getOverlay(player) {
+		let element = overlaysByPlayer.get(player);
+		if (!element) {
+			element = player.querySelector(`#${OVERLAY_ID}`) || createOverlayElement();
+			if (!element.querySelector('.yt-vol-text')) {
+				element.replaceChildren();
+				const fresh = createOverlayElement();
+				element = fresh;
+			}
+			overlaysByPlayer.set(player, element);
+		}
+		if (element.parentElement !== player) {
+			player.appendChild(element);
+		}
+		activeOverlay = element;
+		return element;
+	}
+
+	function showOverlay(player, volume, muted = false) {
 		const element = getOverlay(player);
-		element.textContent = `${volume}%`;
-		element.style.display = 'block';
+		const icon = element.querySelector('.yt-vol-icon');
+		const text = element.querySelector('.yt-vol-text');
+		if (icon) icon.textContent = getVolumeIcon(volume, muted);
+		if (text) text.textContent = `${volume}%`;
+
 		clearTimeout(overlayTimer);
+		clearTimeout(overlayHideTimer);
+
+		element.style.visibility = 'visible';
+		requestAnimationFrame(() => {
+			element.style.opacity = '1';
+			element.style.transform = 'translateY(0) scale(1)';
+		});
+
 		overlayTimer = setTimeout(() => {
-			element.style.display = 'none';
+			element.style.opacity = '0';
+			element.style.transform = 'translateY(-4px) scale(0.97)';
+			overlayHideTimer = setTimeout(() => {
+				element.style.visibility = 'hidden';
+				overlayHideTimer = null;
+			}, 150);
 			overlayTimer = null;
 		}, settings.overlayDuration);
 	}
+
 	function hideOverlay() {
 		clearTimeout(overlayTimer);
+		clearTimeout(overlayHideTimer);
 		overlayTimer = null;
-		if (overlay?.isConnected) {
-			overlay.style.display = 'none';
+		overlayHideTimer = null;
+		if (activeOverlay?.isConnected) {
+			activeOverlay.style.opacity = '0';
+			activeOverlay.style.transform = 'translateY(-4px) scale(0.97)';
+			activeOverlay.style.visibility = 'hidden';
 		}
 	}
+
 	// === MOUSE WHEEL CONTROL ===
 	function handleScroll(event) {
+		if (location.pathname !== '/watch') return;
+		if (event.deltaY === 0) return;
+		if (event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return;
+		if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
 		if (!getVideoId()) return;
-		if (event.deltaX !== 0 || event.deltaY === 0) return;
-		if (event.ctrlKey || event.shiftKey ||
-			event.altKey || event.metaKey) return;
+
 		const player = getPlayer(event.target);
 		if (!player) return;
+
 		let currentVolume;
 		try {
 			currentVolume = player.getVolume();
@@ -366,45 +528,70 @@
 			return;
 		}
 		if (!Number.isFinite(currentVolume)) return;
-		const newVolume = Math.max(0, Math.min(100,
-			currentVolume + (event.deltaY < 0
-				? settings.volumeStep
-				: -settings.volumeStep)
-		));
+
+		const delta = event.deltaY < 0 ? settings.volumeStep : -settings.volumeStep;
+		const newVolume = Math.max(0, Math.min(100, currentVolume + delta));
+
 		event.preventDefault();
 		event.stopImmediatePropagation();
-		if (newVolume === currentVolume) return;
+
+		let isMuted = false;
 		try {
-			player.setVolume(newVolume);
-			showOverlay(player, newVolume);
+			if (typeof player.isMuted === 'function') {
+				isMuted = Boolean(player.isMuted());
+			}
+			if (newVolume !== currentVolume) {
+				player.setVolume(newVolume);
+			}
+			if (newVolume > 0 && isMuted && typeof player.unMute === 'function') {
+				player.unMute();
+				isMuted = false;
+			}
+			showOverlay(player, newVolume, isMuted);
 		} catch {
 			return;
 		}
 	}
+
 	// === DEFAULT VIDEO VOLUME ===
+	function cancelDefaultVolumeRetry() {
+		if (defaultVolumeRetryTimer !== null) {
+			clearTimeout(defaultVolumeRetryTimer);
+			defaultVolumeRetryTimer = null;
+		}
+	}
+
 	function applyDefaultVolume(token, videoId, attempts = 0) {
+		cancelDefaultVolumeRetry();
 		if (token !== defaultVolumeToken) return;
 		if (getVideoId() !== videoId) return;
 		if (!settings.enableDefaultVolume) return;
-		const player = getPlayer(
-			document.querySelector(PLAYER_SELECTOR)
-		);
+
+		const player = getPlayer(document.querySelector(PLAYER_SELECTOR));
 		if (player) {
 			try {
 				player.setVolume(settings.defaultVolume);
 				lastDefaultVideoId = videoId;
 				return;
 			} catch {
-				// Retry if the player is not ready.
+				// Retry if the player is not ready yet.
 			}
 		}
-		if (attempts < 20) {
-			setTimeout(() => {
+
+		if (attempts < 30) {
+			defaultVolumeRetryTimer = setTimeout(() => {
 				applyDefaultVolume(token, videoId, attempts + 1);
 			}, 250);
 		}
 	}
-	function handleNavigation() {
+
+	function handleNavigationStart() {
+		hideOverlay();
+		cancelDefaultVolumeRetry();
+		defaultVolumeToken++;
+	}
+
+	function handleNavigationFinish() {
 		hideOverlay();
 		if (!settings.enableDefaultVolume) return;
 		const videoId = getVideoId();
@@ -412,12 +599,13 @@
 		const token = ++defaultVolumeToken;
 		applyDefaultVolume(token, videoId);
 	}
+
 	// === INITIALIZATION ===
 	window.addEventListener('wheel', handleScroll, {
 		capture: true,
 		passive: false
 	});
-	window.addEventListener('yt-navigate-start', hideOverlay);
-	window.addEventListener('yt-navigate-finish', handleNavigation);
-	handleNavigation();
+	window.addEventListener('yt-navigate-start', handleNavigationStart);
+	window.addEventListener('yt-navigate-finish', handleNavigationFinish);
+	handleNavigationFinish();
 })();
