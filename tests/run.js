@@ -1337,11 +1337,17 @@ test('Z-Indexes da interface são centralizados e preservam os valores existente
   const values = ['Z_INDEX_OVERLAY', 'Z_INDEX_SETTINGS', 'Z_INDEX_INLINE_EDITOR']
     .map(name => vm.runInNewContext(`${extractConst(name)}; ${name}`));
   assert.deepEqual(values, ['999999', '2147483646', '2147483647']);
-  assert.match(source, /z-index:\s*\$\{Z_INDEX_SETTINGS\};/);
+  // Cada valor aparece uma única vez no código: na declaração da constante.
+  // Pega literais reintroduzidos em qualquer formato (CSS, objeto JS, string, número).
+  for (const value of values) {
+    assert.equal(source.split(value).length - 1, 1, `${value} deve aparecer só na declaração da constante`);
+  }
+  assert.match(extractFunction('openSettings'), /'z-index': Z_INDEX_SETTINGS/);
   assert.match(extractFunction('openInlineNumberEditor'), /'z-index': Z_INDEX_INLINE_EDITOR/);
   assert.match(extractFunction('createOverlayElement'), /zIndex: Z_INDEX_OVERLAY/);
-  assert.doesNotMatch(source, /z-index:\s*214748364[67];/);
-  assert.doesNotMatch(source, /zIndex:\s*'999999'/);
+  const css = source.match(/const SETTINGS_CSS = `([\s\S]*?)`;/)?.[1];
+  assert.ok(css, 'SETTINGS_CSS não encontrado');
+  assert.doesNotMatch(css, /z-index/, 'z-index dentro do shadow root não tem efeito e não deve voltar');
 });
 
 test('estilos dinâmicos não usam cssText concatenado', () => {

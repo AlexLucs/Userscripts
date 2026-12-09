@@ -5,6 +5,14 @@ O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachange
 
 ## [Não publicado]
 
+## [1.9.4] - 2026-12-09
+
+### Alterado
+- Removido o `z-index` do `.backdrop` do modal: dentro do shadow root ele só valia em relação aos irmãos e não tinha efeito sobre a página. A sobreposição ao YouTube continua garantida pelo `Z_INDEX_SETTINGS` aplicado ao host.
+
+### Testes
+- O teste de centralização dos Z-Indexes passou a exigir que cada valor apareça uma única vez no código (na declaração da constante), o que detecta literais reintroduzidos em qualquer formato. Antes, um valor fixo no host do modal (`'z-index': '2147483646'`) passava despercebido. O teste também confere o uso de `Z_INDEX_SETTINGS` em `openSettings()` e a ausência de `z-index` no CSS do shadow root.
+
 ## [1.9.3] - 2026-12-09
 
 ### Alterado

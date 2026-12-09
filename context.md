@@ -3,7 +3,7 @@
 Documento de contexto técnico do projeto: o que é, como está organizado, quais decisões já foram tomadas e o que ainda precisa ser verificado. Serve de ponto de partida para retomar o trabalho (por uma pessoa ou por uma IA) sem reler todo o histórico.
 
 - **Repositório:** https://github.com/AlexLucs/Userscripts
-- **Versão atual:** 1.9.3 (2026-12-09)
+- **Versão atual:** 1.9.4 (2026-12-09)
 - **Arquivo distribuído:** `youtube-volume.user.js` (userscript único, sem dependências)
 - **Ambiente validado manualmente:** Firefox + Violentmonkey
 - **Idioma:** interface, comentários e documentação em português do Brasil; a descrição do cabeçalho do userscript fica em inglês.
@@ -88,9 +88,9 @@ LICENSE                        MIT
 ### Camadas visuais da interface
 
 - `Z_INDEX_OVERLAY` = `999999` (indicador de volume).
-- `Z_INDEX_SETTINGS` = `2147483646` (modal de configurações).
+- `Z_INDEX_SETTINGS` = `2147483646` (host do modal de configurações; o CSS dentro do shadow root não usa `z-index`, que lá não teria efeito sobre a página).
 - `Z_INDEX_INLINE_EDITOR` = `2147483647` (editor numérico).
-- Manter a hierarquia e os valores centralizados; há teste de regressão para impedir que os números voltem a ficar dispersos no código.
+- Manter a hierarquia e os valores centralizados. O teste de regressão exige que cada valor apareça uma única vez no código (na declaração da constante), em qualquer formato, e que os três pontos de uso usem as constantes.
 
 ## Testes
 
@@ -107,10 +107,10 @@ LICENSE                        MIT
 
 ## Pendências e pontos a verificar manualmente
 
-- [ ] Confirmar que o job `release` publicou a `v1.9.3` (branch `release`, tag e GitHub Release). Se falhar por permissão, liberar "Read and write permissions" para workflows nas configurações do repositório ou ajustar regras de proteção do branch `release`.
+- [ ] Confirmar que o job `release` publicou a `v1.9.4` (branch `release`, tag e GitHub Release). Se falhar por permissão, liberar "Read and write permissions" para workflows nas configurações do repositório ou ajustar regras de proteção do branch `release`.
 - [ ] Testar no Firefox: em 0% e 100% a página não rola com o ponteiro sobre o vídeo e volta a rolar com o ponteiro fora do player.
 - [ ] Avaliar no Firefox o touchpad (deltas pequenos e variáveis) antes de mudar `WHEEL_PIXELS_PER_STEP`. Rodas convencionais não são problema: eventos em linhas ou com |deltaY| ≥ 30 px (inclusive os ≈48 px/clique do Firefox) já contam como um passo imediato.
-- [ ] Testar em tela cheia a 1.9.3: abrir e fechar a grade por botão, `V`, rolagem e `Esc`, e conferir que a roda alterna entre grade e volume de acordo (idioma não importa mais).
+- [ ] Testar em tela cheia a 1.9.4: abrir e fechar a grade por botão, `V`, rolagem e `Esc`, e conferir que a roda alterna entre grade e volume de acordo (idioma não importa mais).
 - [ ] Confirmar que os atalhos do YouTube escutam o teclado na fase de bolha; se usarem captura, o `stopPropagation()` no host do modal não basta.
 - [ ] Testar em tela cheia: abrir o modal, rolar e clicar nele sem afetar o vídeo.
 - [ ] Se algum usuário relatar a grade sem as classes `ytp-fullscreen-grid-active`/`-peeking` (outra interface), capturar o DOM e validar a reserva (o `MutationObserver` dela não observa `style`).

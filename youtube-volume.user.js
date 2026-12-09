@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.9.3
+// @version      1.9.4
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -25,7 +25,7 @@
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
 	// === CONFIGURAÇÕES PADRÃO E CONSTANTES ===
-	const SCRIPT_VERSION = '1.9.3';
+	const SCRIPT_VERSION = '1.9.4';
 	// Fonte única para valores padrão, limites, incrementos e unidades das configurações.
 	const SETTING_SPECS = Object.freeze({
 		volumeStep: Object.freeze({ defaultValue: 5, min: 1, max: 50, step: 1, unit: '%' }),
@@ -39,7 +39,8 @@
 	));
 	const STORAGE_KEY = 'youtubeVolumeSettings';
 	const LOG_PREFIX = '[YouTube Volume Control]';
-	// Camadas visuais da interface.
+	// Camadas visuais da interface. O modal usa Z_INDEX_SETTINGS no host; dentro do
+	// shadow root um z-index não teria efeito sobre a página.
 	const Z_INDEX_OVERLAY = '999999';
 	const Z_INDEX_SETTINGS = '2147483646';
 	const Z_INDEX_INLINE_EDITOR = '2147483647';
@@ -671,7 +672,6 @@
 		.backdrop {
 			position: absolute;
 			inset: 0;
-			z-index: ${Z_INDEX_SETTINGS};
 			background: rgba(0, 0, 0, 0.65);
 			backdrop-filter: blur(3px);
 			display: flex;
