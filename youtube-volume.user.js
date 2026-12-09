@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.5.2
+// @version      1.5.3
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -25,7 +25,7 @@
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
 	// === DEFAULT SETTINGS ===
-	const SCRIPT_VERSION = '1.5.2';
+	const SCRIPT_VERSION = '1.5.3';
 	const DEFAULT_SETTINGS = {
 		volumeStep: 5,
 		enableDefaultVolume: false,
@@ -40,6 +40,7 @@
 	const PLAYER_SELECTOR = '.html5-video-player';
 	const VOLUME_CONTROL_SELECTOR = '.ytp-volume-panel, .ytp-mute-button, .ytp-volume-slider, .ytp-volume-control';
 	const THUMBS_OPEN_TIMEOUT_MS = 5000;
+	const THUMBS_EXIT_CHECK_DELAY_MS = 160;
 	const THUMBS_STATE = Object.freeze({ VOLUME: 'volume', OPENING: 'opening', ACTIVE: 'active' });
 
 	let settings = loadSettings();
@@ -53,6 +54,9 @@
 	let fullscreenThumbsState = THUMBS_STATE.VOLUME;
 	let fullscreenThumbsObserver = null;
 	let fullscreenThumbsActivatedAt = 0;
+	let fullscreenThumbsSyncTimer = null;
+	let fullscreenThumbsSyncFrame = null;
+	let activeInlineEditor = null;
 
 	// === SETTINGS STORAGE ===
 	function clamp(value, min, max) {
@@ -174,15 +178,24 @@
 	}
 
 	function hasAnyVisibleThumbsShelf(player) {
-		const containers = getFullscreenThumbsContainers(player);
-		if (containers.some(el => isThumbsShelfInViewport(el, player))) return true;
-		// Classes de estado do player são um fallback quando o YouTube recria
-		// a grade e o contêiner ainda não está disponível no mesmo frame.
-		return containers.length === 0 && Boolean(player && (
-			player.classList.contains('ytp-fullscreen-grid-active') ||
+		if (!player) return false;
+
+		// Verifica os cartões reais, não os contêineres externos que podem ocupar
+		// toda a área do player mesmo depois que a grade saiu da tela.
+		const thumbItems = player.querySelectorAll(
+			'.ytp-modern-videowall-still, .ytp-videowall-still'
+		);
+		if (thumbItems.length) {
+			return Array.from(thumbItems).some(el => isThumbsShelfInViewport(el, player));
+		}
+
+		// Fallback somente durante a abertura, quando o YouTube ainda não inseriu
+		// os cartões no DOM. Depois de ACTIVE, a ausência dos cartões encerra o modo.
+		const hasGridState = player.classList.contains('ytp-fullscreen-grid-active') ||
 			player.classList.contains('ytp-grid-scrolling') ||
-			player.classList.contains('ytp-fullscreen-grid-peeking')
-		));
+			player.classList.contains('ytp-grid-scrollable') ||
+			player.classList.contains('ytp-fullscreen-grid-peeking');
+		return fullscreenThumbsState === THUMBS_STATE.OPENING && hasGridState;
 	}
 
 	function isMoreVideosShelfElement(el) {
@@ -219,10 +232,36 @@
 	function resetFullscreenThumbsMode() {
 		fullscreenThumbsState = THUMBS_STATE.VOLUME;
 		fullscreenThumbsActivatedAt = 0;
+		if (fullscreenThumbsSyncTimer !== null) {
+			clearTimeout(fullscreenThumbsSyncTimer);
+			fullscreenThumbsSyncTimer = null;
+		}
+		if (fullscreenThumbsSyncFrame !== null) {
+			cancelAnimationFrame(fullscreenThumbsSyncFrame);
+			fullscreenThumbsSyncFrame = null;
+		}
 		if (fullscreenThumbsObserver) {
 			fullscreenThumbsObserver.disconnect();
 			fullscreenThumbsObserver = null;
 		}
+	}
+
+	// Revalida após o scroll nativo/atualização visual do YouTube, agrupando
+	// eventos próximos para não encerrar o modo durante uma transição curta.
+	function scheduleFullscreenThumbsSync(delay = 0) {
+		if (fullscreenThumbsState === THUMBS_STATE.VOLUME) return;
+		if (fullscreenThumbsSyncTimer !== null) clearTimeout(fullscreenThumbsSyncTimer);
+		if (fullscreenThumbsSyncFrame !== null) {
+			cancelAnimationFrame(fullscreenThumbsSyncFrame);
+			fullscreenThumbsSyncFrame = null;
+		}
+		fullscreenThumbsSyncTimer = setTimeout(() => {
+			fullscreenThumbsSyncTimer = null;
+			fullscreenThumbsSyncFrame = requestAnimationFrame(() => {
+				fullscreenThumbsSyncFrame = null;
+				syncFullscreenThumbsState();
+			});
+		}, Math.max(0, delay));
 	}
 
 	function syncFullscreenThumbsState() {
@@ -250,7 +289,7 @@
 		}
 		if (!player || fullscreenThumbsState === THUMBS_STATE.VOLUME) return;
 		fullscreenThumbsObserver = new MutationObserver(() => {
-			if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) requestAnimationFrame(syncFullscreenThumbsState);
+			scheduleFullscreenThumbsSync(THUMBS_EXIT_CHECK_DELAY_MS);
 		});
 		fullscreenThumbsObserver.observe(player, {
 			subtree: true,
@@ -350,7 +389,7 @@
 	}
 
 	function handleWindowScroll() {
-		if (fullscreenThumbsState !== THUMBS_STATE.VOLUME) requestAnimationFrame(syncFullscreenThumbsState);
+		scheduleFullscreenThumbsSync(THUMBS_EXIT_CHECK_DELAY_MS);
 	}
 
 	function shouldAllowFullscreenThumbsScroll(player) {
@@ -368,8 +407,9 @@
 			resetFullscreenThumbsMode();
 			return false;
 		}
-		// Mantém o scroll nativo durante a abertura assíncrona e enquanto a grade estiver visível.
-		requestAnimationFrame(syncFullscreenThumbsState);
+		// Mantém o scroll nativo enquanto a grade estiver visível, mas reavalia
+		// depois da rolagem para detectar quando os cartões saírem do viewport.
+		scheduleFullscreenThumbsSync(THUMBS_EXIT_CHECK_DELAY_MS);
 		return true;
 	}
 
@@ -595,6 +635,32 @@
 		}
 	`;
 
+	// Enquanto um campo numérico estiver ativo, captura as teclas antes dos
+	// atalhos globais do YouTube. stopPropagation não cancela a digitação nativa.
+	function handleInlineEditorKeydown(event) {
+		if (!activeInlineEditor) return;
+		const editor = activeInlineEditor;
+		if (!editor.input?.isConnected) {
+			activeInlineEditor = null;
+			return;
+		}
+		if (event.key === 'Enter') {
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			editor.finish(true);
+			return;
+		}
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			editor.finish(false);
+			return;
+		}
+		// Deixa o navegador inserir os caracteres no input, mas impede que os
+		// atalhos globais do YouTube recebam o mesmo evento.
+		event.stopImmediatePropagation();
+	}
+
 	// === SETTINGS INTERFACE ===
 	function openSettings() {
 		try {
@@ -661,6 +727,8 @@
 						min: String(min),
 						max: String(max),
 						step: '1',
+						inputmode: 'numeric',
+						autocomplete: 'off',
 						value: String(current)
 					});
 
@@ -671,25 +739,16 @@
 					function finish(commit) {
 						if (!editing) return;
 						editing = false;
+						if (activeInlineEditor?.input === input) activeInlineEditor = null;
 						if (commit) {
 							const clamped = clamp(input.value, min, max);
+							input.value = String(clamped);
 							onCommit(clamped);
 						}
 						input.replaceWith(valueEl);
 					}
 
-					input.addEventListener('keydown', e => {
-						if (e.key === 'Enter') {
-							e.preventDefault();
-							e.stopPropagation();
-							finish(true);
-						} else if (e.key === 'Escape') {
-							e.preventDefault();
-							e.stopPropagation();
-							finish(false);
-						}
-					});
-
+					activeInlineEditor = { input, finish };
 					input.addEventListener('blur', () => finish(true));
 				}
 
@@ -815,6 +874,9 @@
 			function closeSettings() {
 				document.removeEventListener('keydown', onKeyDown);
 				document.removeEventListener(SETTINGS_CLOSE_EVENT, closeSettings);
+				if (activeInlineEditor?.input?.getRootNode() === shadow) {
+					activeInlineEditor.finish(false);
+				}
 				host.remove();
 			}
 
@@ -1212,6 +1274,7 @@
 		passive: false
 	});
 	document.addEventListener('click', handleDocumentClick, { capture: true });
+	window.addEventListener('keydown', handleInlineEditorKeydown, { capture: true });
 	document.addEventListener('pointerdown', handleUserVolumeInteraction, { capture: true });
 	document.addEventListener('keydown', handleUserVolumeInteraction, { capture: true });
 	document.addEventListener('keydown', handleFullscreenThumbsShortcut, { capture: true });
