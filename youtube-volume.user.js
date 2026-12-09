@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.9.2
+// @version      1.9.3
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -25,7 +25,7 @@
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
 	// === CONFIGURAÇÕES PADRÃO E CONSTANTES ===
-	const SCRIPT_VERSION = '1.9.2';
+	const SCRIPT_VERSION = '1.9.3';
 	// Fonte única para valores padrão, limites, incrementos e unidades das configurações.
 	const SETTING_SPECS = Object.freeze({
 		volumeStep: Object.freeze({ defaultValue: 5, min: 1, max: 50, step: 1, unit: '%' }),
@@ -39,6 +39,10 @@
 	));
 	const STORAGE_KEY = 'youtubeVolumeSettings';
 	const LOG_PREFIX = '[YouTube Volume Control]';
+	// Camadas visuais da interface.
+	const Z_INDEX_OVERLAY = '999999';
+	const Z_INDEX_SETTINGS = '2147483646';
+	const Z_INDEX_INLINE_EDITOR = '2147483647';
 
 	// Interface própria.
 	const OVERLAY_ATTRIBUTE = 'data-vm-youtube-volume-overlay';
@@ -667,7 +671,7 @@
 		.backdrop {
 			position: absolute;
 			inset: 0;
-			z-index: 2147483646;
+			z-index: ${Z_INDEX_SETTINGS};
 			background: rgba(0, 0, 0, 0.65);
 			backdrop-filter: blur(3px);
 			display: flex;
@@ -882,7 +886,7 @@
 			margin: '0', background: secondary, border: `1px solid ${accent}`,
 			'border-radius': '7px', 'box-shadow': '0 2px 10px rgba(0,0,0,.22)',
 			'font-family': fontFamily, 'font-size': `${fontSize}px`, 'font-weight': '700',
-			'line-height': '1', color: textColor, 'z-index': '2147483647',
+			'line-height': '1', color: textColor, 'z-index': Z_INDEX_INLINE_EDITOR,
 			'pointer-events': 'auto'
 		});
 
@@ -1092,7 +1096,7 @@
 			setImportantStyles(host, {
 				all: 'initial', position: 'fixed', inset: '0', display: 'block',
 				width: '100vw', height: '100vh', margin: '0', padding: '0',
-				border: '0', 'z-index': '2147483646', 'pointer-events': 'none'
+				border: '0', 'z-index': Z_INDEX_SETTINGS, 'pointer-events': 'none'
 			});
 			const previousFocus = document.activeElement;
 			mountRoot.appendChild(host);
@@ -1381,7 +1385,7 @@
 			borderRadius: '10px',
 			border: '1px solid rgba(255, 255, 255, 0.14)',
 			boxShadow: '0 6px 24px rgba(0, 0, 0, 0.35)',
-			zIndex: '999999',
+			zIndex: Z_INDEX_OVERLAY,
 			pointerEvents: 'none',
 			transition: 'opacity 140ms ease, transform 140ms ease',
 			visibility: 'hidden'

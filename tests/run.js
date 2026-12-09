@@ -1151,6 +1151,199 @@ test('modal associa labels, isola teclado e contém o foco', () => {
   assert.match(extractFunction('openInlineNumberEditor'), /addEventListener\('resize', onResize\)/);
 });
 
+function makeInlineNumberEditorContext() {
+  const created = [];
+  const listeners = new Map();
+  const additions = [];
+  const removals = [];
+  const commits = [];
+  let closes = 0;
+
+  const fakeWindow = {
+    innerWidth: 1280,
+    innerHeight: 720,
+    getComputedStyle() {
+      return {
+        getPropertyValue: () => '',
+        color: '#18181b',
+        fontFamily: 'Arial',
+        fontSize: '13px'
+      };
+    },
+    addEventListener(type, callback) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(callback);
+      additions.push({ type, callback });
+    },
+    removeEventListener(type, callback) {
+      removals.push({ type, callback });
+      listeners.get(type)?.delete(callback);
+    },
+    dispatch(type) {
+      for (const callback of [...(listeners.get(type) || [])]) callback();
+    },
+    listenerCount(type) {
+      return listeners.get(type)?.size || 0;
+    }
+  };
+
+  function createEl(tag, properties = {}) {
+    const elementListeners = new Map();
+    const element = {
+      tagName: tag.toUpperCase(),
+      value: properties.value ?? '',
+      style: {},
+      addEventListener(type, callback) {
+        if (!elementListeners.has(type)) elementListeners.set(type, []);
+        elementListeners.get(type).push(callback);
+      },
+      trigger(type, event = {}) {
+        for (const callback of elementListeners.get(type) || []) {
+          callback({
+            preventDefault() {},
+            stopPropagation() {},
+            ...event
+          });
+        }
+      },
+      append() {},
+      remove() { this.removed = true; },
+      select() { this.selected = true; }
+    };
+    created.push(element);
+    return element;
+  }
+
+  const valueEl = {
+    style: {},
+    getBoundingClientRect: () => ({ height: 20, right: 200, top: 100 }),
+    closest: () => ({})
+  };
+  const mountRoot = { appendChild() {} };
+  const context = load({
+    functions: ['openInlineNumberEditor'],
+    vars: { activeInlineEditor: null },
+    globals: {
+      SETTING_SPECS: { inlineTest: { min: 0, max: 100, step: 1, unit: '%' } },
+      SETTINGS_EDITOR_ATTRIBUTE: 'data-test-editor',
+      SETTINGS_ISOLATED_POINTER_EVENTS: ['click', 'wheel'],
+      Z_INDEX_INLINE_EDITOR: '2147483647',
+      window: fakeWindow,
+      createEl,
+      setImportantStyles() {},
+      normalizeSettingValue: (_key, value) => Math.max(0, Math.min(100, Number(value))),
+      stopEventPropagation: event => event.stopPropagation(),
+      focusElement() {}
+    }
+  });
+
+  function openEditor() {
+    context.openInlineNumberEditor({
+      shadow: {},
+      valueEl,
+      settingKey: 'inlineTest',
+      label: 'Valor',
+      getCurrent: () => 25,
+      onCommit: value => commits.push(value),
+      mountRoot,
+      onClose: () => { closes++; }
+    });
+    return created.filter(element => element.tagName === 'INPUT').at(-1);
+  }
+
+  return {
+    openEditor,
+    fakeWindow,
+    created,
+    additions,
+    removals,
+    commits,
+    closeCount: () => closes
+  };
+}
+
+function assertResizeListenerRemoved(context) {
+  assert.equal(context.fakeWindow.listenerCount('resize'), 0, 'listener de resize deve ser removido');
+  assert.equal(context.removals.length, context.additions.length, 'cada registro deve ter uma remoção');
+  for (let index = 0; index < context.additions.length; index++) {
+    assert.equal(context.removals[index].type, 'resize');
+    assert.strictEqual(context.removals[index].callback, context.additions[index].callback,
+      'a remoção deve usar a mesma referência do callback registrado');
+  }
+}
+
+test('editor inline remove o listener de resize ao confirmar com Enter', () => {
+  const context = makeInlineNumberEditorContext();
+  const input = context.openEditor();
+  assert.equal(context.fakeWindow.listenerCount('resize'), 1);
+  input.value = '42';
+  input.trigger('keydown', { key: 'Enter' });
+  assert.deepEqual(context.commits, [42]);
+  assert.equal(context.closeCount(), 1);
+  assertResizeListenerRemoved(context);
+  input.trigger('blur');
+  assert.equal(context.closeCount(), 1, 'um segundo encerramento não deve executar onClose novamente');
+  assert.deepEqual(context.commits, [42]);
+});
+
+test('editor inline remove o listener de resize ao cancelar com Escape', () => {
+  const context = makeInlineNumberEditorContext();
+  const input = context.openEditor();
+  input.value = '99';
+  input.trigger('keydown', { key: 'Escape' });
+  assert.deepEqual(context.commits, [], 'Escape não deve confirmar o valor');
+  assert.equal(context.closeCount(), 1);
+  assertResizeListenerRemoved(context);
+});
+
+test('editor inline remove o listener de resize ao perder o foco', () => {
+  const context = makeInlineNumberEditorContext();
+  const input = context.openEditor();
+  input.value = '37';
+  input.trigger('blur');
+  assert.deepEqual(context.commits, [37]);
+  assert.equal(context.closeCount(), 1);
+  assertResizeListenerRemoved(context);
+});
+
+test('editor inline confirma e remove o listener quando a janela é redimensionada', () => {
+  const context = makeInlineNumberEditorContext();
+  const input = context.openEditor();
+  input.value = '64';
+  context.fakeWindow.dispatch('resize');
+  assert.deepEqual(context.commits, [64]);
+  assert.equal(context.closeCount(), 1);
+  assertResizeListenerRemoved(context);
+  context.fakeWindow.dispatch('resize');
+  assert.equal(context.closeCount(), 1, 'redimensionamentos posteriores não devem reencerrar o editor');
+});
+
+test('aberturas sucessivas do editor inline não acumulam listeners de resize', () => {
+  const context = makeInlineNumberEditorContext();
+  const firstInput = context.openEditor();
+  assert.equal(context.fakeWindow.listenerCount('resize'), 1);
+  firstInput.trigger('keydown', { key: 'Escape' });
+  assert.equal(context.fakeWindow.listenerCount('resize'), 0);
+
+  const secondInput = context.openEditor();
+  assert.equal(context.fakeWindow.listenerCount('resize'), 1);
+  secondInput.trigger('blur');
+  assert.equal(context.fakeWindow.listenerCount('resize'), 0);
+  assert.equal(context.closeCount(), 2);
+  assertResizeListenerRemoved(context);
+});
+
+test('Z-Indexes da interface são centralizados e preservam os valores existentes', () => {
+  const values = ['Z_INDEX_OVERLAY', 'Z_INDEX_SETTINGS', 'Z_INDEX_INLINE_EDITOR']
+    .map(name => vm.runInNewContext(`${extractConst(name)}; ${name}`));
+  assert.deepEqual(values, ['999999', '2147483646', '2147483647']);
+  assert.match(source, /z-index:\s*\$\{Z_INDEX_SETTINGS\};/);
+  assert.match(extractFunction('openInlineNumberEditor'), /'z-index': Z_INDEX_INLINE_EDITOR/);
+  assert.match(extractFunction('createOverlayElement'), /zIndex: Z_INDEX_OVERLAY/);
+  assert.doesNotMatch(source, /z-index:\s*214748364[67];/);
+  assert.doesNotMatch(source, /zIndex:\s*'999999'/);
+});
+
 test('estilos dinâmicos não usam cssText concatenado', () => {
   assert.doesNotMatch(source, /\.style\.cssText/);
 });

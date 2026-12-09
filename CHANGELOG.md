@@ -5,6 +5,18 @@ O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachange
 
 ## [Não publicado]
 
+## [1.9.3] - 2026-12-09
+
+### Alterado
+- As camadas visuais do indicador, do modal de configurações e do editor numérico passaram a usar constantes nomeadas, preservando os valores e a hierarquia existentes.
+
+### Testes
+- Ampliada a cobertura do editor numérico para verificar a remoção do listener de `resize` ao confirmar, cancelar, perder o foco ou redimensionar a janela, além da idempotência do encerramento e da ausência de acúmulo em aberturas sucessivas.
+- Adicionado teste para garantir a centralização dos Z-Indexes e a preservação dos valores existentes.
+
+### Documentação
+- Adicionada documentação JSDoc à função `extractReleaseNotes()`, descrevendo seus parâmetros e retorno.
+
 ## [1.9.2] - 2026-12-09
 
 ### Alterado (grade "Mais vídeos" em tela cheia)

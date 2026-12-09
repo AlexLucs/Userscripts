@@ -6,6 +6,13 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+/**
+ * Extrai do changelog as notas correspondentes a uma versão específica.
+ *
+ * @param {string} changelog Conteúdo completo do CHANGELOG.
+ * @param {string} version Versão exata que deve ser localizada.
+ * @returns {string | null} Notas da versão ou null quando não encontradas.
+ */
 function extractReleaseNotes(changelog, version) {
   const lines = changelog.split(/\r?\n/);
   const escaped = version.replace(/\./g, '\\.');
