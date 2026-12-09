@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.5.5
+// @version      1.6.0
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -25,14 +25,18 @@
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
 	// === DEFAULT SETTINGS ===
-	const SCRIPT_VERSION = '1.5.5';
-	const DEFAULT_SETTINGS = {
-		volumeStep: 5,
-		enableDefaultVolume: false,
-		defaultVolume: 20,
-		overlayDuration: 1000,
-		overlayFontSize: 36
-	};
+	const SCRIPT_VERSION = '1.6.0';
+	// Fonte única para valores padrão, limites, incrementos e unidades das configurações.
+	const SETTING_SPECS = Object.freeze({
+		volumeStep: Object.freeze({ defaultValue: 5, min: 1, max: 50, step: 1, unit: '%' }),
+		enableDefaultVolume: Object.freeze({ defaultValue: false, type: 'boolean' }),
+		defaultVolume: Object.freeze({ defaultValue: 20, min: 0, max: 100, step: 1, unit: '%' }),
+		overlayDuration: Object.freeze({ defaultValue: 1000, min: 250, max: 3000, step: 250, unit: ' ms' }),
+		overlayFontSize: Object.freeze({ defaultValue: 36, min: 14, max: 96, step: 1, unit: ' px' })
+	});
+	const DEFAULT_SETTINGS = Object.freeze(Object.fromEntries(
+		Object.entries(SETTING_SPECS).map(([key, spec]) => [key, spec.defaultValue])
+	));
 	const STORAGE_KEY = 'youtubeVolumeSettings';
 	const OVERLAY_ID = 'vm-youtube-volume-overlay';
 	const SETTINGS_ID = 'vm-youtube-settings';
@@ -59,46 +63,42 @@
 	let activeInlineEditor = null;
 
 	// === SETTINGS STORAGE ===
-	function clamp(value, min, max) {
-		const number = Number(value);
-		if (!Number.isFinite(number)) return min;
-		return Math.max(min, Math.min(max, Math.round(number)));
+	function normalizeSettingValue(key, value) {
+		const spec = SETTING_SPECS[key];
+		if (!spec) return value;
+		if (spec.type === 'boolean') return Boolean(value);
+		const numeric = Number(value);
+		const fallback = Number.isFinite(numeric) ? numeric : spec.defaultValue;
+		const bounded = Math.max(spec.min, Math.min(spec.max, fallback));
+		const stepped = spec.min + Math.round((bounded - spec.min) / spec.step) * spec.step;
+		return Math.max(spec.min, Math.min(spec.max, stepped));
+	}
+
+	function normalizeSettings(values) {
+		const source = values && typeof values === 'object' && !Array.isArray(values) ? values : {};
+		return Object.fromEntries(Object.entries(SETTING_SPECS).map(([key, spec]) => [
+			key,
+			normalizeSettingValue(key, source[key] ?? spec.defaultValue)
+		]));
 	}
 
 	function loadSettings() {
 		try {
-			const saved = GM_getValue(STORAGE_KEY, {});
-			if (!saved || typeof saved !== 'object') {
-				return { ...DEFAULT_SETTINGS };
-			}
-			return {
-				volumeStep: clamp(saved.volumeStep ?? DEFAULT_SETTINGS.volumeStep, 1, 50),
-				enableDefaultVolume: Boolean(saved.enableDefaultVolume ?? DEFAULT_SETTINGS.enableDefaultVolume),
-				defaultVolume: clamp(saved.defaultVolume ?? DEFAULT_SETTINGS.defaultVolume, 0, 100),
-				overlayDuration: clamp(saved.overlayDuration ?? DEFAULT_SETTINGS.overlayDuration, 250, 3000),
-				overlayFontSize: clamp(saved.overlayFontSize ?? DEFAULT_SETTINGS.overlayFontSize, 14, 96)
-			};
+			return normalizeSettings(GM_getValue(STORAGE_KEY, DEFAULT_SETTINGS));
 		} catch {
 			return { ...DEFAULT_SETTINGS };
 		}
 	}
 
 	function saveSettings(newSettings) {
-		const sanitized = {
-			volumeStep: clamp(newSettings.volumeStep, 1, 50),
-			enableDefaultVolume: Boolean(newSettings.enableDefaultVolume),
-			defaultVolume: clamp(newSettings.defaultVolume, 0, 100),
-			overlayDuration: clamp(newSettings.overlayDuration, 250, 3000),
-			overlayFontSize: clamp(newSettings.overlayFontSize, 14, 96)
-		};
+		const sanitized = normalizeSettings(newSettings);
 		try {
 			GM_setValue(STORAGE_KEY, sanitized);
 			settings = sanitized;
-			if (activeOverlay) {
-				applyOverlayTypography(activeOverlay);
-			}
+			if (activeOverlay) applyOverlayTypography(activeOverlay);
 			return true;
-		} catch {
+		} catch (error) {
+			console.error('[YouTube Volume Control] Falha ao salvar configurações:', error);
 			return false;
 		}
 	}
@@ -544,19 +544,6 @@
 		.value:hover {
 			background: var(--btn-secondary);
 		}
-		.inline-input {
-			width: 84px;
-			padding: 3px 6px;
-			font-size: 13px;
-			font-weight: 700;
-			font-variant-numeric: tabular-nums;
-			text-align: right;
-			color: var(--text);
-			background: var(--btn-secondary);
-			border: 1px solid var(--accent);
-			border-radius: 6px;
-			outline: none;
-		}
 		input[type=range] {
 			width: 100%;
 			cursor: pointer;
@@ -636,6 +623,8 @@
 	`;
 
 	// === SETTINGS INTERFACE ===
+	// Mantém cada configuração derivada de SETTING_SPECS e usa um editor numérico
+	// flutuante isolado para evitar atalhos do YouTube sem perder o tema do modal.
 	function openSettings() {
 		try {
 			// Fecha montagens anteriores (inclusive de outra instância do userscript) e recria uma única janela.
@@ -677,7 +666,8 @@
 				statusEl.textContent = message;
 			}
 
-			function makeEditableValue({ labelContainer, getMin, getMax, getCurrent, onCommit }) {
+			function makeEditableValue({ labelContainer, settingKey, getCurrent, onCommit }) {
+				const spec = SETTING_SPECS[settingKey];
 				const valueEl = createEl('span', {
 					className: 'value',
 					title: 'Clique para digitar'
@@ -689,53 +679,113 @@
 				function startEditing(event) {
 					event.stopPropagation();
 					if (editing) return;
+					if (activeInlineEditor) activeInlineEditor.finish(false);
 					editing = true;
 
-					const min = getMin();
-					const max = getMax();
-					const current = getCurrent();
+					const current = normalizeSettingValue(settingKey, getCurrent());
 					const rect = valueEl.getBoundingClientRect();
-					const originalVisibility = valueEl.style.visibility;
+					const panel = valueEl.closest('.panel');
+					const panelStyle = panel ? window.getComputedStyle(panel) : window.getComputedStyle(valueEl);
+					const valueStyle = window.getComputedStyle(valueEl);
+					const accent = panelStyle.getPropertyValue('--accent').trim() || '#2563eb';
+					const secondary = panelStyle.getPropertyValue('--btn-secondary').trim() || '#e5e7eb';
+					const textColor = panelStyle.color || '#18181b';
+					const mutedColor = panelStyle.getPropertyValue('--muted').trim() || textColor;
+					const fontFamily = panelStyle.fontFamily || 'system-ui, sans-serif';
+					const fontSize = Math.max(12, parseFloat(valueStyle.fontSize) || 13);
+					const digitWidth = Math.max(34, String(spec.max).length * 9 + 4);
+					const unitWidth = Math.ceil(spec.unit.length * fontSize * 0.52);
+					const editorWidth = Math.max(56, Math.min(112, digitWidth + unitWidth + 20));
+					const editorHeight = Math.max(26, Math.ceil(rect.height + 6));
+					const editorLeft = Math.max(4, Math.min(
+						window.innerWidth - editorWidth - 4,
+						rect.right - editorWidth
+					));
+					const editorTop = Math.max(4, Math.min(
+						window.innerHeight - editorHeight - 4,
+						rect.top + (rect.height - editorHeight) / 2
+					));
 
-					// O editor é montado fora do Shadow DOM fechado. Assim, os atalhos
-					// do YouTube recebem o próprio input como event.target e não
-					// interpretam os dígitos (0-9) como comandos de navegação do vídeo.
-					// type=text evita as particularidades de edição de input[type=number];
-					// inputmode numeric solicita teclado numérico em dispositivos móveis.
-					const input = createEl('input', {
-						type: 'text',
-						className: 'inline-input',
-						inputmode: 'numeric',
-						pattern: '[0-9]*',
-						autocomplete: 'off',
-						spellcheck: 'false',
-						maxlength: String(String(max).length),
-						value: String(current),
-						'aria-label': 'Digite um valor numérico'
-					});
-					input.style.cssText = [
+					// O editor fica fora do Shadow DOM para que o YouTube não interprete
+					// os dígitos como atalhos. Um invólucro isolado reproduz o tema do modal,
+					// alinha o campo pela borda direita do valor e mantém a unidade visível.
+					const editor = createEl('div', { role: 'group', 'aria-label': 'Editar valor' });
+					editor.style.cssText = [
+						'all:initial!important',
 						'position:fixed!important',
-						'top:' + Math.round(rect.top) + 'px!important',
-						'left:' + Math.round(rect.left) + 'px!important',
-						'width:' + Math.max(84, Math.ceil(rect.width)) + 'px!important',
-						'height:' + Math.max(24, Math.ceil(rect.height)) + 'px!important',
+						'top:' + Math.round(editorTop) + 'px!important',
+						'left:' + Math.round(editorLeft) + 'px!important',
+						'width:' + Math.round(editorWidth) + 'px!important',
+						'height:' + Math.round(editorHeight) + 'px!important',
 						'box-sizing:border-box!important',
-						'padding:3px 6px!important',
-						'font:700 13px system-ui,sans-serif!important',
-						'font-variant-numeric:tabular-nums!important',
-						'text-align:right!important',
-						'color:#18181b!important',
-						'background:#e5e7eb!important',
-						'border:1px solid #2563eb!important',
-						'border-radius:6px!important',
-						'outline:none!important',
+						'display:flex!important',
+						'align-items:center!important',
+						'gap:3px!important',
+						'padding:2px 6px!important',
 						'margin:0!important',
+						'background:' + secondary + '!important',
+						'border:1px solid ' + accent + '!important',
+						'border-radius:7px!important',
+						'box-shadow:0 2px 10px rgba(0,0,0,.22)!important',
+						'font-family:' + fontFamily + '!important',
+						'font-size:' + fontSize + 'px!important',
+						'font-weight:700!important',
+						'line-height:1!important',
+						'color:' + textColor + '!important',
 						'z-index:2147483647!important',
 						'pointer-events:auto!important'
 					].join(';');
 
+					const input = createEl('input', {
+						type: 'text',
+						inputmode: 'numeric',
+						pattern: '[0-9]*',
+						autocomplete: 'off',
+						spellcheck: 'false',
+						maxlength: String(String(spec.max).length),
+						value: String(current),
+						'aria-label': 'Digite um valor numérico'
+					});
+					input.style.cssText = [
+						'all:initial!important',
+						'display:block!important',
+						'flex:1 1 auto!important',
+						'min-width:0!important',
+						'width:100%!important',
+						'height:100%!important',
+						'box-sizing:border-box!important',
+						'padding:0!important',
+						'margin:0!important',
+						'border:0!important',
+						'outline:none!important',
+						'background:transparent!important',
+						'font-family:' + fontFamily + '!important',
+						'font-size:' + fontSize + 'px!important',
+						'font-weight:700!important',
+						'font-variant-numeric:tabular-nums!important',
+						'line-height:1!important',
+						'text-align:right!important',
+						'color:' + textColor + '!important',
+						'caret-color:' + accent + '!important',
+						'user-select:text!important'
+					].join(';');
+
+					const unitEl = createEl('span', { textContent: spec.unit, 'aria-hidden': 'true' });
+					unitEl.style.cssText = [
+						'all:initial!important',
+						'display:block!important',
+						'flex:0 0 auto!important',
+						'font-family:' + fontFamily + '!important',
+						'font-size:' + fontSize + 'px!important',
+						'font-weight:700!important',
+						'line-height:1!important',
+						'color:' + mutedColor + '!important',
+						'white-space:pre!important'
+					].join(';');
+
+					editor.append(input, unitEl);
 					valueEl.style.visibility = 'hidden';
-					(document.body || document.documentElement).appendChild(input);
+					(document.body || document.documentElement).appendChild(editor);
 
 					function finish(commit) {
 						if (!editing) return;
@@ -743,11 +793,10 @@
 						if (activeInlineEditor?.input === input) activeInlineEditor = null;
 						if (commit) {
 							const digits = input.value.replace(/\D/g, '');
-							const clamped = clamp(digits, min, max);
-							onCommit(clamped);
+							if (digits.length) onCommit(normalizeSettingValue(settingKey, digits));
 						}
-						input.remove();
-						valueEl.style.visibility = originalVisibility;
+						editor.remove();
+						valueEl.style.visibility = '';
 					}
 
 					input.addEventListener('input', () => {
@@ -767,13 +816,15 @@
 							finish(false);
 							return;
 						}
-						// Impede propagação de atalhos após o evento chegar ao input,
-						// sem cancelar a digitação padrão do navegador.
 						event.stopPropagation();
 					});
 					input.addEventListener('blur', () => finish(true));
 					activeInlineEditor = { input, finish, shadow };
-					input.focus();
+					try {
+						input.focus({ preventScroll: true });
+					} catch {
+						input.focus();
+					}
 					input.select();
 				}
 
@@ -782,115 +833,101 @@
 				return {
 					setText(text) {
 						valueEl.textContent = text;
+					},
+					getElement() {
+						return valueEl;
 					}
 				};
 			}
 
-			const stepLabel = createEl('div', { className: 'label' }, [
-				createEl('span', { textContent: 'Incremento por rolagem' })
-			]);
-			const stepInput = createEl('input', {
-				type: 'range',
-				min: '1',
-				max: '50',
-				step: '1'
-			});
-			const stepDisplay = makeEditableValue({
-				labelContainer: stepLabel,
-				getMin: () => 1,
-				getMax: () => 50,
-				getCurrent: () => stepInput.value,
-				onCommit: val => {
-					stepInput.value = String(val);
-					updateDisplay();
-				}
-			});
+			// Fábrica única para sliders e seus respectivos valores editáveis.
+			function createRangeSettingControl({ key, label, description, onChange }) {
+				const spec = SETTING_SPECS[key];
+				const labelEl = createEl('div', { className: 'label' }, [
+					createEl('span', { textContent: label })
+				]);
+				const inputEl = createEl('input', {
+					type: 'range',
+					min: String(spec.min),
+					max: String(spec.max),
+					step: String(spec.step)
+				});
+				const display = makeEditableValue({
+					labelContainer: labelEl,
+					settingKey: key,
+					getCurrent: () => inputEl.value,
+					onCommit: value => {
+						inputEl.value = String(value);
+						refreshDisplay();
+						onChange();
+					}
+				});
 
+				function refreshDisplay() {
+					display.setText(`${inputEl.value}${spec.unit}`);
+				}
+
+				inputEl.addEventListener('input', () => {
+					refreshDisplay();
+					onChange();
+				});
+				const children = [labelEl, inputEl];
+				if (description) {
+					children.push(createEl('div', { className: 'description', textContent: description }));
+				}
+				const groupEl = createEl('div', { className: 'group' }, children);
+
+				return {
+					groupEl,
+					inputEl,
+					getValue: () => normalizeSettingValue(key, inputEl.value),
+					setValue(value) {
+						inputEl.value = String(normalizeSettingValue(key, value));
+						refreshDisplay();
+					}
+				};
+			}
+
+			const stepControl = createRangeSettingControl({
+				key: 'volumeStep',
+				label: 'Incremento por rolagem',
+				description: 'Percentual de alteração a cada movimento do scroll.',
+				onChange: updateDisplay
+			});
 			const enableDefaultInput = createEl('input', { type: 'checkbox' });
-
-			const defaultLabel = createEl('div', { className: 'label' }, [
-				createEl('span', { textContent: 'Volume padrão' })
-			]);
-			const defaultVolumeInput = createEl('input', {
-				type: 'range',
-				min: '0',
-				max: '100',
-				step: '1'
+			const defaultVolumeControl = createRangeSettingControl({
+				key: 'defaultVolume',
+				label: 'Volume padrão',
+				onChange: updateDisplay
 			});
-			const defaultVolumeDisplay = makeEditableValue({
-				labelContainer: defaultLabel,
-				getMin: () => 0,
-				getMax: () => 100,
-				getCurrent: () => defaultVolumeInput.value,
-				onCommit: value => {
-					defaultVolumeInput.value = String(value);
-					updateDisplay();
-				}
+			const durationControl = createRangeSettingControl({
+				key: 'overlayDuration',
+				label: 'Duração do indicador',
+				description: 'Tempo de exibição do percentual na tela.',
+				onChange: updateDisplay
 			});
-			const defaultGroup = createEl('div', { className: 'group' }, [
-				defaultLabel,
-				defaultVolumeInput
-			]);
-
-			const durationLabel = createEl('div', { className: 'label' }, [
-				createEl('span', { textContent: 'Duração do indicador' })
-			]);
-			const durationInput = createEl('input', {
-				type: 'range',
-				min: '250',
-				max: '3000',
-				step: '250'
+			const fontSizeControl = createRangeSettingControl({
+				key: 'overlayFontSize',
+				label: 'Tamanho do indicador',
+				description: 'Tamanho do valor de volume exibido na tela.',
+				onChange: updateDisplay
 			});
-			const durationDisplay = makeEditableValue({
-				labelContainer: durationLabel,
-				getMin: () => 250,
-				getMax: () => 3000,
-				getCurrent: () => durationInput.value,
-				onCommit: val => {
-					durationInput.value = String(val);
-					updateDisplay();
-				}
-			});
-
-			const fontSizeLabel = createEl('div', { className: 'label' }, [
-				createEl('span', { textContent: 'Tamanho do indicador' })
-			]);
-			const fontSizeInput = createEl('input', {
-				type: 'range',
-				min: '14',
-				max: '96',
-				step: '1'
-			});
-			const fontSizeDisplay = makeEditableValue({
-				labelContainer: fontSizeLabel,
-				getMin: () => 14,
-				getMax: () => 96,
-				getCurrent: () => fontSizeInput.value,
-				onCommit: val => {
-					fontSizeInput.value = String(val);
-					updateDisplay();
-				}
-			});
-
+			const defaultGroup = defaultVolumeControl.groupEl;
 			function updateDisplay() {
-				stepDisplay.setText(`${stepInput.value}%`);
-				defaultVolumeDisplay.setText(`${defaultVolumeInput.value}%`);
-				durationDisplay.setText(`${durationInput.value} ms`);
-				fontSizeDisplay.setText(`${fontSizeInput.value} px`);
 				defaultGroup.classList.toggle('hidden', !enableDefaultInput.checked);
 			}
 
 			function setValues(value) {
-				stepInput.value = String(value.volumeStep);
+				stepControl.setValue(value.volumeStep);
 				enableDefaultInput.checked = Boolean(value.enableDefaultVolume);
-				defaultVolumeInput.value = String(value.defaultVolume);
-				durationInput.value = String(value.overlayDuration);
-				fontSizeInput.value = String(value.overlayFontSize);
+				defaultVolumeControl.setValue(value.defaultVolume);
+				durationControl.setValue(value.overlayDuration);
+				fontSizeControl.setValue(value.overlayFontSize);
 				updateDisplay();
 			}
 
 			function onKeyDown(event) {
-				if (event.key === 'Escape') {
+				if (event.key === 'Escape' && !activeInlineEditor) {
 					event.preventDefault();
 					closeSettings();
 				}
@@ -907,18 +944,14 @@
 
 			function persistCurrentValues() {
 				return saveSettings({
-					volumeStep: stepInput.value,
+					volumeStep: stepControl.getValue(),
 					enableDefaultVolume: enableDefaultInput.checked,
-					defaultVolume: defaultVolumeInput.value,
-					overlayDuration: durationInput.value,
-					overlayFontSize: fontSizeInput.value
+					defaultVolume: defaultVolumeControl.getValue(),
+					overlayDuration: durationControl.getValue(),
+					overlayFontSize: fontSizeControl.getValue()
 				});
 			}
 
-			stepInput.addEventListener('input', updateDisplay);
-			defaultVolumeInput.addEventListener('input', updateDisplay);
-			durationInput.addEventListener('input', updateDisplay);
-			fontSizeInput.addEventListener('input', updateDisplay);
 			enableDefaultInput.addEventListener('change', updateDisplay);
 
 			const closeXButton = createEl('button', {
@@ -965,14 +998,7 @@
 					}),
 					closeXButton
 				]),
-				createEl('div', { className: 'group' }, [
-					stepLabel,
-					stepInput,
-					createEl('div', {
-						className: 'description',
-						textContent: 'Percentual de alteração a cada movimento do scroll.'
-					})
-				]),
+				stepControl.groupEl,
 				createEl('div', { className: 'group' }, [
 					createEl('div', { className: 'row' }, [
 						createEl('div', {}, [
@@ -989,22 +1015,8 @@
 					])
 				]),
 				defaultGroup,
-				createEl('div', { className: 'group' }, [
-					durationLabel,
-					durationInput,
-					createEl('div', {
-						className: 'description',
-						textContent: 'Tempo de exibição do percentual na tela.'
-					})
-				]),
-				createEl('div', { className: 'group' }, [
-					fontSizeLabel,
-					fontSizeInput,
-					createEl('div', {
-						className: 'description',
-						textContent: 'Tamanho do valor de volume exibido na tela.'
-					})
-				]),
+				durationControl.groupEl,
+				fontSizeControl.groupEl,
 				createEl('div', { className: 'buttons' }, [
 					resetButton,
 					saveButton
@@ -1086,7 +1098,7 @@
 	}
 
 	function applyOverlayTypography(el) {
-		const size = clamp(settings.overlayFontSize, 14, 96);
+		const size = normalizeSettingValue('overlayFontSize', settings.overlayFontSize);
 		if (size === DEFAULT_SETTINGS.overlayFontSize) {
 			el.style.fontSize = 'clamp(20px, 3vw, 36px)';
 		} else {
