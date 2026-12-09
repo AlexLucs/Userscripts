@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.4.0
+// @version      1.4.1
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -19,7 +19,7 @@
 	'use strict';
 
 	// === USER SETTINGS ===
-	const VOLUME_STEP = 2;
+	const VOLUME_STEP = 1;
 	const OVERLAY_DURATION = 1000;
 	// === /USER SETTINGS ===
 
@@ -55,17 +55,19 @@
 		if (!overlay) {
 			overlay = document.createElement('div');
 			overlay.id = OVERLAY_ID;
+
 			overlay.style.cssText = [
 				'position:fixed',
-				'top:10%',
-				'left:50%',
-				'transform:translateX(-50%)',
-				'padding:10px 20px',
+				'top:24px',
+				'right:32px',
+				'padding:8px 16px',
 				'background:rgba(0,0,0,0.7)',
 				'color:#fff',
-				'font-size:18px',
-				'border-radius:5px',
-				'z-index:99999',
+				'font-size:36px',
+				'font-weight:700',
+				'line-height:1.2',
+				'border-radius:8px',
+				'z-index:999999',
 				'pointer-events:none',
 				'display:none'
 			].join(';');
@@ -82,7 +84,7 @@
 	function showOverlay(volume) {
 		const element = getOverlay();
 
-		element.textContent = `Volume: ${volume}%`;
+		element.textContent = `${volume}%`;
 		element.style.display = 'block';
 
 		clearTimeout(overlayTimer);
@@ -105,7 +107,7 @@
 	function handleScroll(event) {
 		if (!isWatchPage()) return;
 
-		// Ignore horizontal scrolling and modified scroll events.
+		// Ignore horizontal and modified scrolling.
 		if (event.deltaX !== 0 || event.deltaY === 0) return;
 
 		if (event.ctrlKey || event.shiftKey ||
@@ -131,8 +133,10 @@
 				: -VOLUME_STEP)
 		));
 
-		// Prevent page scrolling only when the player is valid.
+		// Consume the event to prevent YouTube from
+		// interpreting the same scroll as thumbnail navigation.
 		event.preventDefault();
+		event.stopImmediatePropagation();
 
 		if (newVolume === currentVolume) return;
 
@@ -144,14 +148,13 @@
 		}
 	}
 
-	// Single delegated listener: no need to track video elements.
-	document.addEventListener('wheel', handleScroll, {
+	// Capture wheel events before they reach the player.
+	window.addEventListener('wheel', handleScroll, {
 		capture: true,
 		passive: false
 	});
 
-	// Clean up visual state during YouTube SPA navigation.
+	// Hide the indicator during SPA navigation.
 	window.addEventListener('yt-navigate-start', hideOverlay);
 
-	// No MutationObserver required.
 })();
