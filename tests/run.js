@@ -115,7 +115,7 @@ class FakeElement {
     return selectorList.split(',').map(s => s.trim()).some(selector => this.matchesCompound(selector));
   }
   matchesCompound(selector) {
-    const parts = selector.match(/^[a-z]+|#[\w-]+|\.[\w-]+|\[[^\]]+\]/gi) || [];
+    const parts = selector.match(/^[a-z][a-z0-9-]*|#[\w-]+|\.[\w-]+|\[[^\]]+\]/gi) || [];
     if (parts.join('') !== selector) return false;
     return parts.every(part => {
       if (part[0] === '#') return this.id === part.slice(1);
@@ -154,6 +154,9 @@ test('versões do cabeçalho, interface, package.json e CHANGELOG são idêntica
 test('metadados mantêm execução sem frames, somente https e permissões mínimas', () => {
   assert.match(source, /^\/\/ @noframes$/m);
   assert.match(source, /^\/\/ @match\s+https:\/\/www\.youtube\.com\/\*$/m);
+  assert.match(source, /^\/\/ @match\s+https:\/\/m\.youtube\.com\/\*$/m);
+  const matches = [...source.matchAll(/^\/\/ @match\s+(\S+)$/gm)].map(m => m[1]);
+  assert.deepEqual(matches.sort(), ['https://m.youtube.com/*', 'https://www.youtube.com/*'], 'nenhum outro domínio');
   assert.doesNotMatch(source, /^\/\/ @match\s+\*:\/\//m);
   for (const grant of ['GM_getValue', 'GM_setValue', 'GM_registerMenuCommand']) {
     assert.match(source, new RegExp(`^// @grant\\s+${grant}$`, 'm'));
@@ -431,7 +434,7 @@ test('sequência irregular de touchpad: deltas variados, inversão curta e pausa
 function runWheel({
   volume = 25, muted = false, deltaY = -100, deltaMode = 0, setVolumeError = false,
   setVolumeNoop = false, confirmError = false, mutedApi = 'ok', thumbs = false, fullscreen = false,
-  fromSettings = false, events = 1
+  fromSettings = false, events = 1, getVideoIdImpl = null, noPlayer = false
 } = {}) {
   const state = {
     volume, muted, prevented: 0, stopped: 0, scheduled: null, overlay: null, warnings: [], manual: 0
@@ -458,9 +461,9 @@ function runWheel({
     functions: ['resetWheelAccumulator', 'consumeWheelStep', 'trySetPlayerVolume', 'consumeWheelEvent', 'readPlayerMuted', 'safeShowOverlay', 'handleWheel'],
     globals: {
       Date: { now: () => 1000 },
-      getVideoId: () => 'video-1',
+      getVideoId: getVideoIdImpl || (() => 'video-1'),
       isFromSettingsUi: () => fromSettings,
-      getPlayerFromEvent: () => player,
+      getPlayerFromEvent: () => (noPlayer ? null : player),
       resolveThumbsWheelMode: () => thumbs,
       isPlayerFullscreen: () => fullscreen,
       settings: { volumeStep: 5 },
@@ -477,6 +480,7 @@ function runWheel({
       stopImmediatePropagation() { state.stopped++; }
     });
   }
+  state.player = player;
   return state;
 }
 
@@ -942,21 +946,22 @@ class FakePlayer {
   contains(element) { return element === this; }
 }
 
-function makePlayerContext(players, { primary = null, cached = null } = {}) {
+function makePlayerContext(players, { primary = null, cached = null, shorts = null, pathname = '/watch' } = {}) {
   const fakeDocument = {
     fullscreenElement: null,
     querySelector(selector) {
       if (selector === '#movie_player') return primary;
+      if (selector === '#shorts-player') return shorts;
       if (selector.endsWith('.ytp-fullscreen')) return players.find(p => p.fullscreen) || null;
       return null;
     },
     querySelectorAll() { return players; }
   };
   return load({
-    consts: ['PLAYER_SELECTOR', 'PRIMARY_PLAYER_SELECTOR'],
+    consts: ['PLAYER_SELECTOR', 'PRIMARY_PLAYER_SELECTOR', 'SHORTS_PLAYER_SELECTOR', 'INLINE_PREVIEW_SELECTOR', 'SHORTS_PATH_PREFIX'],
     vars: { cachedCurrentPlayer: cached },
-    functions: ['isUsablePlayer', 'findFullscreenPlayer', 'findPrimaryPlayer', 'isCurrentPlayerReference', 'getCurrentPlayer'],
-    globals: { document: fakeDocument, Element: class {} }
+    functions: ['isInlinePreviewPlayer', 'isUsablePlayer', 'isShortsPage', 'findFullscreenPlayer', 'findPrimaryPlayer', 'isCurrentPlayerReference', 'getCurrentPlayer'],
+    globals: { document: fakeDocument, Element: class {}, location: { pathname, search: '' } }
   });
 }
 
@@ -1055,9 +1060,9 @@ test('volume padrão automático altera só o player e não persiste a preferên
   let persisted = false;
   const player = { isConnected: true, getVolume: () => currentVolume, setVolume(v) { currentVolume = v; } };
   const ctx = load({
-    consts: ['DEFAULT_VOLUME_MAX_ATTEMPTS', 'DEFAULT_VOLUME_RETRY_MS', 'DEFAULT_VOLUME_TOLERANCE'],
+    consts: ['DEFAULT_VOLUME_MAX_ATTEMPTS', 'DEFAULT_VOLUME_RETRY_MS', 'DEFAULT_VOLUME_TOLERANCE', 'INLINE_PREVIEW_SELECTOR'],
     vars: { defaultVolumeRetryTimer: null, defaultVolumeToken: 4, lastDefaultVideoId: null },
-    functions: ['isUsablePlayer', 'trySetPlayerVolume', 'applyDefaultVolume'],
+    functions: ['isInlinePreviewPlayer', 'isUsablePlayer', 'trySetPlayerVolume', 'applyDefaultVolume'],
     globals: {
       getVideoId: () => 'video-A',
       settings: { enableDefaultVolume: true, defaultVolume: 42 },
@@ -1082,9 +1087,9 @@ test('volume padrão automático altera só o player e não persiste a preferên
 test('volume padrão automático respeita o token e o limite de tentativas', () => {
   let scheduled = 0;
   const ctx = load({
-    consts: ['DEFAULT_VOLUME_MAX_ATTEMPTS', 'DEFAULT_VOLUME_RETRY_MS', 'DEFAULT_VOLUME_TOLERANCE'],
+    consts: ['DEFAULT_VOLUME_MAX_ATTEMPTS', 'DEFAULT_VOLUME_RETRY_MS', 'DEFAULT_VOLUME_TOLERANCE', 'INLINE_PREVIEW_SELECTOR'],
     vars: { defaultVolumeRetryTimer: null, defaultVolumeToken: 2, lastDefaultVideoId: null },
-    functions: ['isUsablePlayer', 'trySetPlayerVolume', 'applyDefaultVolume'],
+    functions: ['isInlinePreviewPlayer', 'isUsablePlayer', 'trySetPlayerVolume', 'applyDefaultVolume'],
     globals: {
       getVideoId: () => 'video-B',
       settings: { enableDefaultVolume: true, defaultVolume: 42 },
@@ -1103,13 +1108,14 @@ test('volume padrão automático respeita o token e o limite de tentativas', () 
 
 // --- Interação manual ----------------------------------------------------------------
 
-function makeInteractionContext(body) {
+function makeInteractionContext(body, { pathname = '/watch' } = {}) {
   let manual = 0;
   const ctx = load({
-    consts: ['PLAYER_SELECTOR', 'VOLUME_CONTROL_SELECTOR', 'VOLUME_SHORTCUT_KEYS', 'SETTINGS_ID', 'SETTINGS_EDITOR_ATTRIBUTE', 'SETTINGS_UI_SELECTOR'],
-    functions: ['getEventPath', 'getEventTargetElement', 'isFromSettingsUi', 'handleUserVolumeInteraction'],
+    consts: ['PLAYER_SELECTOR', 'VOLUME_CONTROL_SELECTOR', 'VOLUME_SHORTCUT_KEYS', 'SETTINGS_ID', 'SETTINGS_EDITOR_ATTRIBUTE', 'SETTINGS_UI_SELECTOR', 'SHORTS_PATH_PREFIX', 'SHORTS_NAVIGATION_KEYS'],
+    functions: ['getEventPath', 'getEventTargetElement', 'isFromSettingsUi', 'isShortsPage', 'handleUserVolumeInteraction'],
     globals: {
       Element: FakeElement,
+      location: { pathname, search: '' },
       document: { body, documentElement: new FakeElement('html') },
       getVideoId: () => 'video-1',
       markManualVolumeInteraction() { manual++; }
@@ -1133,6 +1139,125 @@ test('teclas dentro do modal de configurações não contam como interação de 
   const { ctx, manual } = makeInteractionContext(body);
   ctx.handleUserVolumeInteraction({ type: 'keydown', key: 'ArrowUp', target: host });
   assert.equal(manual(), 0);
+});
+
+test('nos Shorts, ↑/↓ trocam de vídeo e não contam como interação de volume; M continua contando', () => {
+  const body = new FakeElement('body');
+  const { ctx, manual } = makeInteractionContext(body, { pathname: '/shorts/abcdefghijk' });
+  ctx.handleUserVolumeInteraction({ type: 'keydown', key: 'ArrowUp', target: body });
+  ctx.handleUserVolumeInteraction({ type: 'keydown', key: 'ArrowDown', target: body });
+  assert.equal(manual(), 0);
+  ctx.handleUserVolumeInteraction({ type: 'keydown', key: 'm', target: body });
+  assert.equal(manual(), 1);
+});
+
+// --- Identificação do vídeo (rotas e player) ------------------------------------------
+
+function makeVideoIdContext(pathname, search = '', currentPlayer = null) {
+  return load({
+    consts: ['VIDEO_ID_PATTERN', 'VIDEO_PATH_PATTERNS'],
+    functions: ['getVideoIdFromUrl', 'getPlayerVideoId', 'getVideoId'],
+    globals: { location: { pathname, search }, URLSearchParams, getCurrentPlayer: () => currentPlayer }
+  });
+}
+
+const VIDEO_URL_CASES = [
+  ['/watch', '?v=7k3_EkTx1zk', '7k3_EkTx1zk'],
+  ['/watch', '?v=7k3_EkTx1zk&t=42s&list=PL123', '7k3_EkTx1zk'],
+  ['/watch', '?list=PL123', null],
+  ['/watch', '?v=curto', null],
+  ['/live/7k3_EkTx1zk', '', '7k3_EkTx1zk'],
+  ['/live/7k3_EkTx1zk', '?si=abc123', '7k3_EkTx1zk'],
+  ['/live/7k3_EkTx1zk/', '', '7k3_EkTx1zk'],
+  ['/shorts/aB-_0123456', '', 'aB-_0123456'],
+  ['/embed/7k3_EkTx1zk', '?autoplay=1', '7k3_EkTx1zk'],
+  ['/clip/UgkxAbCdEfGhIjKlMnOpQrStUvWxYz012345', '', null],
+  ['/', '', null],
+  ['/results', '?search_query=live', null],
+  ['/@canal/live', '', null],
+  ['/@canal/shorts', '', null],
+  ['/live/7k3_EkTx1zkX', '', null],
+  ['/feed/subscriptions', '', null]
+];
+
+test('ID pelo endereço cobre /watch, /live, /shorts e /embed e rejeita outras rotas', () => {
+  for (const [pathname, search, expected] of VIDEO_URL_CASES) {
+    const ctx = makeVideoIdContext(pathname, search);
+    assert.equal(ctx.getVideoIdFromUrl(), expected, `${pathname}${search}`);
+  }
+});
+
+test('ID pelo player tolera API ausente, exceção e valor inválido', () => {
+  const ctx = makeVideoIdContext('/');
+  assert.equal(ctx.getPlayerVideoId(null), null);
+  assert.equal(ctx.getPlayerVideoId({}), null);
+  assert.equal(ctx.getPlayerVideoId({ getVideoData() { throw new Error('x'); } }), null);
+  assert.equal(ctx.getPlayerVideoId({ getVideoData: () => null }), null);
+  assert.equal(ctx.getPlayerVideoId({ getVideoData: () => ({ video_id: '' }) }), null);
+  assert.equal(ctx.getPlayerVideoId({ getVideoData: () => ({ video_id: 42 }) }), null);
+  assert.equal(ctx.getPlayerVideoId({ getVideoData: () => ({ video_id: '7k3_EkTx1zk' }) }), '7k3_EkTx1zk');
+});
+
+test('endereço tem prioridade; sem ID no endereço vale o player (miniplayer, clipe, canal)', () => {
+  const stale = { getVideoData: () => ({ video_id: 'oldVideo000' }) };
+  assert.equal(makeVideoIdContext('/shorts/aB-_0123456', '', stale).getVideoId(), 'aB-_0123456');
+  assert.equal(makeVideoIdContext('/', '', stale).getVideoId(), 'oldVideo000');
+  assert.equal(makeVideoIdContext('/clip/Ugkx123', '', stale).getVideoId(stale), 'oldVideo000');
+  assert.equal(makeVideoIdContext('/', '', null).getVideoId(), null);
+});
+
+test('wheel em /live/ID altera o volume (regressão até a 1.9.4)', () => {
+  const ctx = makeVideoIdContext('/live/7k3_EkTx1zk');
+  const state = runWheel({ getVideoIdImpl: player => ctx.getVideoId(player) });
+  assert.equal(state.volume, 30);
+  assert.equal(state.prevented, 1);
+});
+
+test('wheel no miniplayer fora de /watch usa o vídeo do player', () => {
+  let requestedWith;
+  const state = runWheel({ getVideoIdImpl: player => { requestedWith = player; return 'abcdefghijk'; } });
+  assert.equal(requestedWith, state.player, 'o ID é pedido para o player do evento');
+  assert.equal(state.volume, 30);
+});
+
+test('wheel sem vídeo identificável ou fora de um player não é consumido', () => {
+  const noId = runWheel({ getVideoIdImpl: () => null });
+  assert.equal(noId.volume, 25);
+  assert.equal(noId.prevented, 0);
+  const noPlayer = runWheel({ noPlayer: true });
+  assert.equal(noPlayer.volume, 25);
+  assert.equal(noPlayer.prevented, 0);
+});
+
+test('prévias de miniaturas nunca são players utilizáveis', () => {
+  const ctx = load({
+    consts: ['INLINE_PREVIEW_SELECTOR', 'PLAYER_SELECTOR'],
+    functions: ['isInlinePreviewPlayer', 'isUsablePlayer', 'getPlayer'],
+    globals: { Element: FakeElement }
+  });
+  const makePlayer = parent => Object.assign(
+    new FakeElement('div', { classes: ['html5-video-player'], parent }),
+    { getVolume: () => 50, setVolume() {} }
+  );
+  const shell = tag => new FakeElement(tag);
+  assert.equal(ctx.isUsablePlayer(makePlayer(shell('ytd-watch-flexy'))), true);
+  for (const container of [shell('ytd-video-preview'),
+    new FakeElement('div', { attrs: { id: 'inline-preview-player' } }),
+    new FakeElement('div', { attrs: { id: 'inline-player' } })]) {
+    const player = makePlayer(container);
+    assert.equal(ctx.isUsablePlayer(player), false);
+    assert.equal(ctx.getPlayer(player), null);
+  }
+});
+
+test('nos Shorts o player principal é o #shorts-player, não um #movie_player oculto', () => {
+  const hiddenMovie = new FakePlayer('movie_player', { visible: false });
+  const shorts = new FakePlayer('shorts-player', { playing: true });
+  const ctx = makePlayerContext([hiddenMovie, shorts], { primary: hiddenMovie, shorts, pathname: '/shorts/aB-_0123456' });
+  assert.equal(ctx.getCurrentPlayer(true), shorts);
+  assert.equal(ctx.isCurrentPlayerReference(hiddenMovie), false);
+  const watch = makePlayerContext([hiddenMovie, shorts], { primary: hiddenMovie, shorts, pathname: '/watch' });
+  assert.equal(watch.getCurrentPlayer(true), hiddenMovie);
 });
 
 // --- Interface de configurações (estrutura) -------------------------------------------

@@ -3,7 +3,7 @@
 Documento de contexto técnico do projeto: o que é, como está organizado, quais decisões já foram tomadas e o que ainda precisa ser verificado. Serve de ponto de partida para retomar o trabalho (por uma pessoa ou por uma IA) sem reler todo o histórico.
 
 - **Repositório:** https://github.com/AlexLucs/Userscripts
-- **Versão atual:** 1.9.4 (2026-12-09)
+- **Versão atual:** 1.9.6 (2026-12-10)
 - **Arquivo distribuído:** `youtube-volume.user.js` (userscript único, sem dependências)
 - **Ambiente validado manualmente:** Firefox + Violentmonkey
 - **Idioma:** interface, comentários e documentação em português do Brasil; a descrição do cabeçalho do userscript fica em inglês.
@@ -33,11 +33,11 @@ LICENSE                        MIT
 |---|---|
 | Configurações padrão e constantes | `SETTING_SPECS` (fonte única de padrões, limites, passos e unidades), seletores, tempos e limiares nomeados |
 | Armazenamento das configurações | `normalizeSettingValue`, `normalizeSettings`, `loadSettings`, `saveSettings` (GM_getValue/GM_setValue) |
-| Seleção do player | `findFullscreenPlayer`, `findPrimaryPlayer`, `getCurrentPlayer` (com cache), `getPlayerFromEvent` |
+| Seleção do player | `isUsablePlayer` (exclui prévias), `isShortsPage`, `findFullscreenPlayer`, `findPrimaryPlayer` (`#shorts-player` em `/shorts/`), `getCurrentPlayer` (com cache), `getPlayerFromEvent` |
 | Grade de thumbnails em tela cheia | Estado nativo por classe (`readNativeGridOpen`); reserva com máquina de estados `VOLUME → OPENING → ACTIVE`, `MutationObserver`, `handleDocumentClick`, atalho `V` |
 | Utilitários de DOM | `createEl`, `setImportantStyles`, `focusElement`, `getSettingsMountRoot` |
 | Interface de configurações | Modal em Shadow DOM fechado; editor numérico flutuante fora do shadow |
-| Interação manual de volume | `markManualVolumeInteraction`, `handleUserVolumeInteraction` |
+| Interação manual de volume | `getVideoIdFromUrl`, `getPlayerVideoId`, `getVideoId`, `markManualVolumeInteraction`, `handleUserVolumeInteraction` |
 | Indicador de volume | Um indicador por player (`data-vm-youtube-volume-overlay`), temporizadores por elemento |
 | Preferência nativa `yt-player-volume` | Atualização com debounce de registros existentes e reconhecidos |
 | Controle pela roda | `consumeWheelStep` (acumulador) e `handleWheel` |
@@ -55,6 +55,10 @@ LICENSE                        MIT
 7. **Isolamento da interface:** Shadow DOM `closed`, montado em `document.fullscreenElement` (no YouTube, o `<html>`) ou no `body`, estilos com `!important` via `setProperty`, nenhum `innerHTML`. O editor numérico fica fora do shadow para receber dígitos sem acionar atalhos do YouTube. Eventos de teclado, ponteiro, clique e roda do modal e do editor param no host/editor (`SETTINGS_ISOLATED_POINTER_EVENTS`), e os handlers globais ignoram eventos vindos da interface (`isFromSettingsUi`).
 8. **Distribuição pelo branch `release`.** `@updateURL`/`@downloadURL` apontam para `release`; `main` é desenvolvimento. O branch é atualizado só pelo CI, quando a versão muda, sempre por fast-forward.
 9. **Estados desconhecidos não viram valores confirmados.** `readPlayerMuted()` retorna `true`/`false`/`null`; `trySetPlayerVolume()` retorna `{ applied, confirmedVolume }` (falha de `setVolume()` ≠ aplicação sem confirmação), e os chamadores decidem o comportamento; volume sem confirmação não é persistido; mudo desconhecido preserva o `muted` gravado e, no indicador, faz o ícone seguir só o volume. Convenção: `boolean` para estado confirmado, `null` para desconhecido, enum (`VOLUME_WRITE_RESULT`) para resultados com mais de duas possibilidades.
+10. **Identificação do vídeo (desde a 1.9.6).** `getVideoId(player)` usa primeiro o endereço (`/watch?v=` e `VIDEO_PATH_PATTERNS`: `/live/`, `/shorts/`, `/embed/`, ID validado por `VIDEO_ID_PATTERN`) e, sem ele, `getPlayerVideoId()` (`getVideoData().video_id`), que cobre miniplayer, `/clip/` e trailer do canal. O endereço tem prioridade porque um player oculto pode guardar o vídeo anterior. Em `handleWheel` o ID é pedido para o player do evento.
+11. **Prévias de miniaturas nunca são controladas.** `isUsablePlayer()` descarta players dentro de `INLINE_PREVIEW_SELECTOR`; sem isso, rolar a página inicial com o ponteiro sobre uma prévia mudaria o volume e travaria a rolagem.
+12. **Shorts (desde a 1.9.6, decisão do usuário).** A roda sobre o vídeo controla o volume; trocar de Short fica para ↑/↓, botões ou rolagem fora do vídeo. Em `/shorts/` o player principal é `SHORTS_PLAYER_SELECTOR` (não um `#movie_player` oculto) e ↑/↓ não contam como interação de volume.
+13. **Escopo de domínios.** `www.youtube.com` e `m.youtube.com`. Fora: embeds em outros sites e `youtube-nocookie.com` (exigiriam remover `@noframes` e ampliar o `@match`), YouTube Music (aplicativo distinto, controle de volume próprio, exigiria captura do DOM), `tv.`/`studio.`/YouTube Kids.
 
 ## Itens avaliados e não adotados (revisão externa da 1.9.0)
 
@@ -92,6 +96,10 @@ LICENSE                        MIT
 - `Z_INDEX_INLINE_EDITOR` = `2147483647` (editor numérico).
 - Manter a hierarquia e os valores centralizados. O teste de regressão exige que cada valor apareça uma única vez no código (na declaração da constante), em qualquer formato, e que os três pontos de uso usem as constantes.
 
+## Forma de trabalho (combinada com o usuário)
+
+As instruções do Project ("YT Volume Control") descrevem o fluxo: ler este arquivo primeiro, revisar → planejar por prioridade → aguardar aprovação → implementar só o aprovado → validar → versionar e documentar. Decisões registradas aqui não devem ser revertidas sem discutir com o usuário.
+
 ## Testes
 
 - `npm run validate` = `node --check` + `node tests/run.js`.
@@ -107,7 +115,11 @@ LICENSE                        MIT
 
 ## Pendências e pontos a verificar manualmente
 
-- [ ] Confirmar que o job `release` publicou a `v1.9.4` (branch `release`, tag e GitHub Release). Se falhar por permissão, liberar "Read and write permissions" para workflows nas configurações do repositório ou ajustar regras de proteção do branch `release`.
+- [ ] 1.9.6 [verificar no navegador]: `/live/7k3_EkTx1zk` permanece como `/live/` na barra e a roda agora controla o volume; `getVideoData()` existe no `#movie_player` e no `#shorts-player`; o id do player dos Shorts é mesmo `shorts-player`; os seletores das prévias (`ytd-video-preview`, `#inline-preview-player`, `#inline-player`) correspondem ao DOM real; miniplayer, `/clip/` e trailer do canal.
+- [ ] Shorts: confirmar se `yt-navigate-finish` dispara ao passar de um Short para outro. Se não disparar, o volume padrão automático só vale no primeiro Short (limitação aceita por ora).
+- [ ] `m.youtube.com`: testar (o usuário fará). Verificar se o site móvel dispara `yt-navigate-start`/`-finish` e se o player expõe `getVolume`/`setVolume`.
+- [x] Job `release` validado em produção (2026-12-09): `v1.9.4` publicada; `release` avançou por fast-forward (`fa034d5..960766b`); tags `v1.9.0`–`v1.9.4` existem; permissões `contents: read` no `validate` e `contents: write` só no `release`.
+- [ ] Revisar e fazer merge dos PRs do Dependabot (`actions/checkout` 7.0.1 e `actions/setup-node` 7.2.0): as versões fixadas (v4.2.2/v4.4.0) usam Node.js 20, já descontinuado nos runners (aviso no log; hoje são forçadas a rodar em Node 24). Conferir que o PR mantém a fixação por SHA com comentário de versão (o teste exige SHA de 40 caracteres). Merge só muda o CI, sem nova versão do userscript.
 - [ ] Testar no Firefox: em 0% e 100% a página não rola com o ponteiro sobre o vídeo e volta a rolar com o ponteiro fora do player.
 - [ ] Avaliar no Firefox o touchpad (deltas pequenos e variáveis) antes de mudar `WHEEL_PIXELS_PER_STEP`. Rodas convencionais não são problema: eventos em linhas ou com |deltaY| ≥ 30 px (inclusive os ≈48 px/clique do Firefox) já contam como um passo imediato.
 - [ ] Testar em tela cheia a 1.9.4: abrir e fechar a grade por botão, `V`, rolagem e `Esc`, e conferir que a roda alterna entre grade e volume de acordo (idioma não importa mais).

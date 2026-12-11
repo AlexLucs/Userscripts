@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Volume Control on Scroll
 // @namespace    https://github.com/AlexLucs/Userscripts
-// @version      1.9.4
+// @version      1.9.6
 // @description  Control YouTube volume using the mouse wheel over the video player.
 // @author       AlexLucs
 // @homepageURL  https://github.com/AlexLucs/Userscripts
@@ -9,6 +9,7 @@
 // @updateURL    https://raw.githubusercontent.com/AlexLucs/Userscripts/release/youtube-volume.user.js
 // @downloadURL  https://raw.githubusercontent.com/AlexLucs/Userscripts/release/youtube-volume.user.js
 // @match        https://www.youtube.com/*
+// @match        https://m.youtube.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
@@ -25,7 +26,7 @@
 	document.documentElement.setAttribute(INSTALL_MARKER, '1');
 
 	// === CONFIGURAÇÕES PADRÃO E CONSTANTES ===
-	const SCRIPT_VERSION = '1.9.4';
+	const SCRIPT_VERSION = '1.9.6';
 	// Fonte única para valores padrão, limites, incrementos e unidades das configurações.
 	const SETTING_SPECS = Object.freeze({
 		volumeStep: Object.freeze({ defaultValue: 5, min: 1, max: 50, step: 1, unit: '%' }),
@@ -63,6 +64,23 @@
 	// Player e preferências internas do YouTube.
 	const PLAYER_SELECTOR = '.html5-video-player';
 	const PRIMARY_PLAYER_SELECTOR = '#movie_player';
+	// Player dos Shorts (rota /shorts/ID), separado do #movie_player.
+	const SHORTS_PLAYER_SELECTOR = '#shorts-player';
+	// Prévias tocadas ao passar o ponteiro sobre miniaturas (início, busca, canais).
+	// Esses players nunca são controlados: a roda sobre eles continua rolando a página.
+	const INLINE_PREVIEW_SELECTOR = 'ytd-video-preview, #inline-preview-player, #inline-player';
+	// Formato de ID de vídeo do YouTube (11 caracteres de [A-Za-z0-9_-]).
+	const VIDEO_ID_PATTERN = /^[\w-]{11}$/;
+	// Rotas com o ID do vídeo no caminho. /watch?v=ID é tratado à parte (ID na query).
+	// /clip/ID não entra: o ID do clipe não é o do vídeo; nele vale o ID informado pelo player.
+	const VIDEO_PATH_PATTERNS = Object.freeze([
+		/^\/live\/([\w-]{11})\/?$/,
+		/^\/shorts\/([\w-]{11})\/?$/,
+		/^\/embed\/([\w-]{11})\/?$/
+	]);
+	const SHORTS_PATH_PREFIX = '/shorts/';
+	// Nos Shorts, ↑/↓ trocam de vídeo em vez de alterar o volume.
+	const SHORTS_NAVIGATION_KEYS = Object.freeze(['arrowup', 'arrowdown']);
 	const VOLUME_CONTROL_SELECTOR = '.ytp-volume-panel, .ytp-mute-button, .ytp-volume-slider, .ytp-volume-control';
 	const VOLUME_SHORTCUT_KEYS = Object.freeze(['arrowup', 'arrowdown', 'm']);
 	const YOUTUBE_VOLUME_STORAGE_KEY = 'yt-player-volume';
@@ -167,9 +185,18 @@
 	}
 
 	// === SELEÇÃO DO PLAYER ===
+	function isInlinePreviewPlayer(player) {
+		return Boolean(player && typeof player.closest === 'function' && player.closest(INLINE_PREVIEW_SELECTOR));
+	}
+
 	function isUsablePlayer(player) {
 		return Boolean(player && player.isConnected &&
-			typeof player.getVolume === 'function' && typeof player.setVolume === 'function');
+			typeof player.getVolume === 'function' && typeof player.setVolume === 'function' &&
+			!isInlinePreviewPlayer(player));
+	}
+
+	function isShortsPage() {
+		return location.pathname.startsWith(SHORTS_PATH_PREFIX);
 	}
 
 	function isPlayerFullscreen(player) {
@@ -187,8 +214,10 @@
 		return isUsablePlayer(candidate) ? candidate : null;
 	}
 
+	// Nos Shorts o player principal é o #shorts-player; um #movie_player oculto de uma
+	// página visitada antes não deve recebê-lo.
 	function findPrimaryPlayer() {
-		const candidate = document.querySelector(PRIMARY_PLAYER_SELECTOR);
+		const candidate = document.querySelector(isShortsPage() ? SHORTS_PLAYER_SELECTOR : PRIMARY_PLAYER_SELECTOR);
 		return isUsablePlayer(candidate) ? candidate : null;
 	}
 
@@ -1300,9 +1329,36 @@
 	GM_registerMenuCommand('Configurações do controle de volume', openSettings);
 
 	// === INTERAÇÃO MANUAL DE VOLUME ===
-	function getVideoId() {
-		if (location.pathname !== '/watch') return null;
-		return new URLSearchParams(location.search).get('v');
+	// ID do vídeo pelo endereço: /watch?v=ID e as rotas de VIDEO_PATH_PATTERNS.
+	function getVideoIdFromUrl(loc = location) {
+		const pathname = String(loc?.pathname || '');
+		if (pathname === '/watch') {
+			const id = new URLSearchParams(loc.search || '').get('v');
+			return id && VIDEO_ID_PATTERN.test(id) ? id : null;
+		}
+		for (const pattern of VIDEO_PATH_PATTERNS) {
+			const match = pattern.exec(pathname);
+			if (match) return match[1];
+		}
+		return null;
+	}
+
+	// ID do vídeo carregado no player (API interna getVideoData). Cobre rotas sem ID no
+	// endereço: miniplayer, /clip/, trailer do canal. null se indisponível ou inválido.
+	function getPlayerVideoId(player) {
+		try {
+			if (!player || typeof player.getVideoData !== 'function') return null;
+			const id = player.getVideoData()?.video_id;
+			return typeof id === 'string' && VIDEO_ID_PATTERN.test(id) ? id : null;
+		} catch {
+			return null;
+		}
+	}
+
+	// O endereço tem prioridade: em /watch e /shorts ele identifica o vídeo da página
+	// mesmo que um player oculto ainda guarde o vídeo anterior.
+	function getVideoId(player = getCurrentPlayer()) {
+		return getVideoIdFromUrl() || getPlayerVideoId(player);
 	}
 
 	// Uma interação manual invalida qualquer tentativa automática ainda pendente.
@@ -1321,7 +1377,8 @@
 			const insidePlayer = Boolean(target.closest(PLAYER_SELECTOR));
 			// Os atalhos globais do YouTube também funcionam com o foco no documento.
 			const globalTarget = target === document.body || target === document.documentElement;
-			volumeShortcut = insidePlayer || (globalTarget && Boolean(getVideoId()));
+			const shortsNavigation = isShortsPage() && SHORTS_NAVIGATION_KEYS.includes(String(event.key).toLowerCase());
+			volumeShortcut = !shortsNavigation && (insidePlayer || (globalTarget && Boolean(getVideoId())));
 		}
 		if (volumeControl || volumeShortcut) markManualVolumeInteraction();
 	}
@@ -1643,11 +1700,13 @@
 		if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
 		// Rolagem sobre o modal de configurações ou o editor numérico não controla o volume.
 		if (isFromSettingsUi(event)) return;
-		const videoId = getVideoId();
-		if (!videoId) return;
 
+		// O player vem da origem do evento (prévias são descartadas em isUsablePlayer);
+		// o ID usa o endereço e, sem ele, o vídeo do próprio player (miniplayer, clipes, canal).
 		const player = getPlayerFromEvent(event);
 		if (!player) return;
+		const videoId = getVideoId(player);
+		if (!videoId) return;
 		if (resolveThumbsWheelMode(player)) {
 			resetWheelAccumulator();
 			return;

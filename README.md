@@ -28,7 +28,7 @@ O cabeçalho do userscript contém `@updateURL` e `@downloadURL` apontando para 
 
 ### Controle de volume
 
-Em uma página de vídeo (`/watch`), posicione o ponteiro sobre o player e use a roda do mouse:
+Posicione o ponteiro sobre o player e use a roda do mouse. Funciona em `/watch?v=`, transmissões e gravações de lives (`/live/ID`), Shorts (`/shorts/ID`), clipes (`/clip/…`), embed aberto direto na aba (`/embed/ID`), no miniplayer e no trailer da página do canal:
 
 - Rolagem para cima: aumenta o volume.
 - Rolagem para baixo: diminui o volume.
@@ -36,6 +36,8 @@ Em uma página de vídeo (`/watch`), posicione o ponteiro sobre o player e use a
 O incremento padrão é de 5 pontos percentuais por clique da roda. O valor pode ser alterado nas configurações.
 
 Rodas convencionais geram um passo por clique. Touchpads e rodas de alta resolução, que emitem muitos deslocamentos pequenos, acumulam cerca de 60 px de rolagem por passo; enquanto o gesto ainda não completou um passo, a página não rola sob o player.
+
+Nos Shorts, a roda sobre o vídeo controla o volume; para trocar de Short, use ↑/↓, os botões laterais ou role com o ponteiro fora do vídeo. As prévias que tocam ao passar o ponteiro sobre miniaturas (página inicial, busca) nunca são controladas: a roda sobre elas continua rolando a página.
 
 Com o ponteiro sobre o player, a roda controla apenas o volume: nos limites de 0% e 100%, o volume permanece no limite, o indicador é exibido e a página não rola (em tela cheia, a rolagem também não abre a grade nativa de "Mais vídeos"). Se o player recusar a alteração (`setVolume()` falhar ou o volume reportado não mudar), o evento é devolvido ao navegador. Rolagens horizontais e eventos modificados por Ctrl, Shift, Alt ou Meta não são usados para controlar o volume; para rolar a página, mova o ponteiro para fora do player.
 
@@ -85,12 +87,12 @@ A opção **Volume padrão automático** não altera essa preferência persistid
 
 ## Compatibilidade e limitações
 
-- O userscript corresponde somente a `https://www.youtube.com/*` e declara `@noframes`.
+- O userscript corresponde a `https://www.youtube.com/*` e `https://m.youtube.com/*` (site móvel, ainda sem validação manual) e declara `@noframes`. Não roda em vídeos incorporados em outros sites, em `youtube-nocookie.com` nem no YouTube Music.
 - Utiliza as APIs GM legadas `GM_getValue`, `GM_setValue` e `GM_registerMenuCommand`.
 - O ambiente validado manualmente durante o desenvolvimento foi Firefox com Violentmonkey.
 - Não há dependências JavaScript externas.
 - O script utiliza métodos expostos pelo player HTML5 do YouTube e seletores da interface. Esses detalhes pertencem à implementação do site e podem mudar sem aviso.
-- O controle pelo scroll exige uma página de vídeo e a origem do evento dentro do player. O comportamento em outras páginas do YouTube não é garantido.
+- O controle pelo scroll exige a origem do evento dentro de um player com vídeo identificável: pelo endereço (`/watch?v=`, `/live/`, `/shorts/`, `/embed/`) ou, nas demais páginas, pelo vídeo carregado no player (`getVideoData()`, API interna do YouTube).
 
 ## Desenvolvimento e testes
 

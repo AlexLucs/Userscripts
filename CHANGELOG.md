@@ -5,6 +5,25 @@ O formato segue, de forma simplificada, o [Keep a Changelog](https://keepachange
 
 ## [Não publicado]
 
+## [1.9.6] - 2026-12-10
+
+### Corrigido
+- A roda não controlava o volume em links `/live/ID` (lives e gravações de lives), porque o vídeo só era reconhecido em `/watch?v=`. O mesmo afetava o volume padrão automático e os atalhos de volume nessas páginas.
+
+### Adicionado
+- Reconhecimento do vídeo por `VIDEO_PATH_PATTERNS` (`/live/`, `/shorts/`, `/embed/`), além de `/watch?v=`, com validação do formato do ID.
+- Reserva pelo vídeo carregado no próprio player (`getVideoData()`), para rotas sem ID no endereço: miniplayer, clipes (`/clip/`) e trailer do canal. O endereço tem prioridade sobre o player.
+- Shorts: a roda sobre o vídeo controla o volume; o `#shorts-player` passa a ser o player principal em `/shorts/`, e ↑/↓ (que trocam de Short) não contam como interação de volume.
+- `@match https://m.youtube.com/*` (site móvel, sem validação manual).
+
+### Alterado
+- Prévias de miniaturas (`ytd-video-preview`, `#inline-preview-player`, `#inline-player`) são excluídas em `isUsablePlayer()` e nunca recebem o volume.
+- `handleWheel` resolve o player do evento antes do ID do vídeo e pede o ID para esse player.
+
+### Testes
+- Tabela de endereços (rotas válidas, IDs inválidos, `/@canal/live`, `/clip/`), leitura do ID pelo player com falhas, prioridade endereço × player, regressão do wheel em `/live/ID`, miniplayer, exclusão das prévias, player dos Shorts e teclas ↑/↓ nos Shorts.
+- O teste de metadados exige exatamente os dois `@match` (www e m).
+
 ## [1.9.4] - 2026-12-09
 
 ### Alterado
